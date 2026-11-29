@@ -108,6 +108,7 @@ All paths, formats, and minimum versions are verified against each harness's off
    - Automatically converts `${VAR}` ↔ `{env:VAR}` for OpenCode, and `Authorization: Bearer ${VAR}` ↔ `bearer_token_env_var` + `env_http_headers` for Codex.
    - Converts timeouts accurately across units: Claude/OpenCode **ms** ↔ Antigravity/Codex/Pi **seconds**.
    - Legacy `sse` servers are skipped with actionable warnings by default or wrapped via `npx -y mcp-remote` when `--bridge-sse` is passed.
+   - **Claude local-scope MCPs** (`~/.claude.json` → `projects[<dir>].mcpServers`, shown as "Local MCPs" in Claude's `/mcp`) are synced automatically in **Project / Local** scope. The target file (e.g. `.agents/mcp_config.json`) is auto-added to the repo's `.git/info/exclude` (local-only, never committed) so personal tokens can't be committed by accident. **Global** scope stays opt-in via `--include-local-mcp` (for `projects[$HOME]`).
 
 ---
 
