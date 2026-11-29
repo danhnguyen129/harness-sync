@@ -63,7 +63,7 @@ fn project_scope_and_local_scope_mcp_precedence_and_gitignore_warning() {
     )
     .unwrap();
 
-    // 1. `--project <dir>` (project scope only: does NOT pull private local MCPs)
+    // 1. `--project <dir>` (project scope: includes Claude local-scope MCPs + git-excludes the target file)
     assert_cmd::cargo::cargo_bin_cmd!("harness-sync")
         .env_remove("CLAUDE_CONFIG_DIR")
         .args([
@@ -81,7 +81,8 @@ fn project_scope_and_local_scope_mcp_precedence_and_gitignore_warning() {
             state_dir.to_str().unwrap(),
         ])
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains(".git/info/exclude"));
 
     assert!(project.join(".agents/skills/deploy/SKILL.md").is_file());
     assert!(project.join(".agents/agents/sec-check.md").is_file());
@@ -89,11 +90,23 @@ fn project_scope_and_local_scope_mcp_precedence_and_gitignore_warning() {
     let proj_mcp: Value =
         serde_json::from_str(&fs::read_to_string(project.join(".agents/mcp_config.json")).unwrap())
             .unwrap();
+    // Claude local-scope MCPs are active for that project in Claude, so Project scope includes them too.
     assert_eq!(
         proj_mcp["mcpServers"]["override-me"]["serverUrl"],
-        "https://project-version.example.com/mcp"
+        "https://local-override.example.com/mcp"
     );
-    assert!(proj_mcp["mcpServers"].get("private-local").is_none());
+    assert_eq!(
+        proj_mcp["mcpServers"]["private-local"]["command"],
+        "local-tool"
+    );
+    assert_eq!(
+        proj_mcp["mcpServers"]["shared-db"]["serverUrl"],
+        "https://project.example.com/mcp"
+    );
+    let exclude = fs::read_to_string(project.join(".git/info/exclude")).unwrap();
+    assert!(exclude
+        .lines()
+        .any(|l| l.trim() == "/.agents/mcp_config.json"));
 
     // 2. `--scope local --project <dir>`: merges local > project precedence & warns about .gitignore!
     assert_cmd::cargo::cargo_bin_cmd!("harness-sync")
@@ -115,8 +128,7 @@ fn project_scope_and_local_scope_mcp_precedence_and_gitignore_warning() {
             state_dir.to_str().unwrap(),
         ])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("not listed in .gitignore"));
+        .success();
 
     let local_mcp: Value =
         serde_json::from_str(&fs::read_to_string(project.join(".agents/mcp_config.json")).unwrap())
@@ -133,6 +145,73 @@ fn project_scope_and_local_scope_mcp_precedence_and_gitignore_warning() {
         local_mcp["mcpServers"]["shared-db"]["serverUrl"],
         "https://project.example.com/mcp"
     );
+    let exclude = fs::read_to_string(project.join(".git/info/exclude")).unwrap();
+    assert_eq!(
+        exclude
+            .lines()
+            .filter(|l| l.trim() == "/.agents/mcp_config.json")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn project_scope_dry_run_does_not_touch_git_exclude() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("my-project");
+    let claude_home = home.join(".claude");
+    let claude_json = home.join(".claude.json");
+    let agy_global = home.join(".gemini/config");
+    let agy_cli = home.join(".gemini/antigravity-cli");
+    let state_dir = home.join("state");
+
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let proj_key = project.to_string_lossy().to_string();
+    fs::write(
+        &claude_json,
+        serde_json::to_string_pretty(&json!({
+            "projects": {
+                proj_key: {
+                    "mcpServers": {
+                        "svc": {
+                            "type": "http",
+                            "url": "https://x.example.com/mcp",
+                            "headers": { "Authorization": "Bearer t" }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_cmd::cargo::cargo_bin_cmd!("harness-sync")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .args([
+            "--project",
+            project.to_str().unwrap(),
+            "--dry-run",
+            "--claude-home",
+            claude_home.to_str().unwrap(),
+            "--claude-json",
+            claude_json.to_str().unwrap(),
+            "--agy-global-dir",
+            agy_global.to_str().unwrap(),
+            "--agy-cli-dir",
+            agy_cli.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("+ svc"))
+        .stdout(predicate::str::contains("would add"));
+
+    assert!(!project.join(".git/info/exclude").exists());
+    assert!(!project.join(".agents/mcp_config.json").exists());
 }
 
 #[test]

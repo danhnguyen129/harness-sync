@@ -362,7 +362,8 @@ impl App {
             },
             OptionRow {
                 label: "Include Claude Local MCP (--include-local-mcp)",
-                description: "Include local-scope MCP servers from ~/.claude.json projects[dir]",
+                description:
+                    "Global: include ~/.claude.json projects[$HOME] MCPs (Project/Local always do)",
                 checked: Some(self.include_local_mcp),
                 value_badge: None,
             },

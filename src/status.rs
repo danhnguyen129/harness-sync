@@ -164,7 +164,9 @@ pub fn run_status_with_overrides(
         for (src_paths, dst_paths) in pairs {
             let manifest = SyncManifest::load(&state_dir, target, &dst_paths.root_dir)?;
             let mut hints = Vec::new();
-            let include_local = opts.include_local_mcp || src_paths.scope_label == "local";
+            // Claude local-scope MCPs (~/.claude.json projects[<dir>].mcpServers) are active for that
+            // project in Claude, so Project/Local scopes always include them; Global stays opt-in.
+            let include_local = opts.include_local_mcp || !src_paths.is_global;
             let read_opts = AdapterReadOptions {
                 include_local_mcp: include_local,
                 include_commands: opts.include_commands,
@@ -531,7 +533,9 @@ pub fn run_doctor_with_overrides(
             if !scopes_checked.contains(&label) {
                 scopes_checked.push(label);
             }
-            let include_local = opts.include_local_mcp || src_paths.scope_label == "local";
+            // Claude local-scope MCPs (~/.claude.json projects[<dir>].mcpServers) are active for that
+            // project in Claude, so Project/Local scopes always include them; Global stays opt-in.
+            let include_local = opts.include_local_mcp || !src_paths.is_global;
             let read_opts = AdapterReadOptions {
                 include_local_mcp: include_local,
                 include_commands: opts.include_commands,

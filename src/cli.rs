@@ -104,7 +104,8 @@ pub struct CommonArgs {
     #[arg(long)]
     pub strict_version: bool,
 
-    /// Include Claude local-scope MCP servers from ~/.claude.json projects[dir].mcpServers.
+    /// In Global scope, also include Claude local-scope MCP servers from ~/.claude.json
+    /// projects[$HOME].mcpServers (Project/Local scopes always include projects[<dir>].mcpServers).
     #[arg(long)]
     pub include_local_mcp: bool,
 

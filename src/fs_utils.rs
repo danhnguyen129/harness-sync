@@ -278,10 +278,108 @@ pub fn is_probably_gitignored(project_root: &Path, rel_path: &str) -> bool {
     false
 }
 
+/// Result of [`ensure_git_info_exclude`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitExcludeOutcome {
+    /// Path is already ignored via `.gitignore` or `.git/info/exclude`.
+    AlreadyIgnored,
+    /// Path was appended to `.git/info/exclude`.
+    Added,
+    /// Dry run: path would be appended to `.git/info/exclude`.
+    WouldAdd,
+    /// `<project>/.git` is not a directory (no repo, or a worktree/submodule `.git` file).
+    NoGitDir,
+}
+
+/// Ensure `rel_path` (relative to `project_root`) is ignored via the local-only
+/// `.git/info/exclude` file (never committed). Idempotent.
+pub fn ensure_git_info_exclude(
+    project_root: &Path,
+    rel_path: &str,
+    dry_run: bool,
+) -> Result<GitExcludeOutcome, SyncError> {
+    let norm = rel_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+
+    if is_probably_gitignored(project_root, &norm) {
+        return Ok(GitExcludeOutcome::AlreadyIgnored);
+    }
+    let git_dir = project_root.join(".git");
+    if !git_dir.is_dir() {
+        return Ok(GitExcludeOutcome::NoGitDir);
+    }
+    if dry_run {
+        return Ok(GitExcludeOutcome::WouldAdd);
+    }
+
+    let exclude_path = git_dir.join("info").join("exclude");
+    let mut content = fs::read_to_string(&exclude_path).unwrap_or_default();
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content
+        .push_str("# Added by harness-sync: synced local-scope MCP config may contain secrets\n");
+    content.push_str(&format!("/{norm}\n"));
+    atomic_write(&exclude_path, content.as_bytes())?;
+    Ok(GitExcludeOutcome::Added)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn git_info_exclude_added_once_and_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        let out = ensure_git_info_exclude(tmp.path(), ".agents/mcp_config.json", false).unwrap();
+        assert_eq!(out, GitExcludeOutcome::Added);
+        let text = fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
+        assert!(text.lines().any(|l| l == "/.agents/mcp_config.json"));
+
+        let again = ensure_git_info_exclude(tmp.path(), ".agents/mcp_config.json", false).unwrap();
+        assert_eq!(again, GitExcludeOutcome::AlreadyIgnored);
+        let text2 = fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            text2
+                .lines()
+                .filter(|l| *l == "/.agents/mcp_config.json")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn git_info_exclude_dry_run_writes_nothing() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        let out = ensure_git_info_exclude(tmp.path(), ".agents/mcp_config.json", true).unwrap();
+        assert_eq!(out, GitExcludeOutcome::WouldAdd);
+        assert!(!tmp.path().join(".git/info/exclude").exists());
+    }
+
+    #[test]
+    fn git_info_exclude_without_git_dir() {
+        let tmp = TempDir::new().unwrap();
+        let out = ensure_git_info_exclude(tmp.path(), ".agents/mcp_config.json", false).unwrap();
+        assert_eq!(out, GitExcludeOutcome::NoGitDir);
+    }
+
+    #[test]
+    fn git_info_exclude_preserves_existing_content_without_trailing_newline() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".git/info")).unwrap();
+        fs::write(tmp.path().join(".git/info/exclude"), "*.log").unwrap();
+        let out = ensure_git_info_exclude(tmp.path(), "./.agents/mcp_config.json", false).unwrap();
+        assert_eq!(out, GitExcludeOutcome::Added);
+        let text = fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
+        assert!(text.starts_with("*.log\n"));
+        assert!(text.lines().any(|l| l == "/.agents/mcp_config.json"));
+    }
 
     #[test]
     fn atomic_write_creates_parents_and_replaces_file() {
