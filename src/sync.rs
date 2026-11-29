@@ -12,7 +12,7 @@ use crate::adapters::{
 };
 use crate::cli::{Category, Scope, SyncOptions};
 use crate::error::SyncError;
-use crate::fs_utils::is_probably_gitignored;
+use crate::fs_utils::{ensure_git_info_exclude, GitExcludeOutcome};
 use crate::model::{CanonicalMcpTransport, CategoryReport, Harness, OpenCodeSchema};
 use crate::paths::{resolve_harness_global, resolve_harness_project, HarnessPaths, PathOverrides};
 use crate::state::SyncManifest;
@@ -274,7 +274,9 @@ where
         // 3. Pre-read all selected source configs BEFORE prompting or cleaning target
         let mut prepared_scopes = Vec::with_capacity(scope_pairs.len());
         for (src_paths, dst_paths) in scope_pairs {
-            let include_local = opts.include_local_mcp || src_paths.scope_label == "local";
+            // Claude local-scope MCPs (~/.claude.json projects[<dir>].mcpServers) are active for that
+            // project in Claude, so Project/Local scopes always include them; Global stays opt-in.
+            let include_local = opts.include_local_mcp || !src_paths.is_global;
             let read_opts = AdapterReadOptions {
                 include_local_mcp: include_local,
                 include_commands: opts.include_commands,
@@ -485,12 +487,21 @@ where
                     if let Some(ref ws_root) = ps.dst_paths.workspace_root {
                         if let Ok(rel) = ps.dst_paths.mcp_file.strip_prefix(ws_root) {
                             let rel_str = rel.to_string_lossy().replace('\\', "/");
-                            if ws_root.join(".git").exists()
-                                && !is_probably_gitignored(ws_root, &rel_str)
-                            {
-                                scope_warnings.push(format!(
-                                    "Security notice: local-scoped MCP server(s) synced into {rel_str}, which is not listed in .gitignore. Consider adding `{rel_str}` to .gitignore so personal tokens are not committed."
-                                ));
+                            match ensure_git_info_exclude(ws_root, &rel_str, opts.dry_run)? {
+                                GitExcludeOutcome::AlreadyIgnored => {}
+                                GitExcludeOutcome::Added => scope_warnings.push(format!(
+                                    "Security: Claude local-scope MCP server(s) synced into {rel_str}; added `/{rel_str}` to .git/info/exclude (local-only ignore, never committed) so personal tokens are not committed."
+                                )),
+                                GitExcludeOutcome::WouldAdd => scope_warnings.push(format!(
+                                    "Security: would add `/{rel_str}` to .git/info/exclude (local-only ignore) because Claude local-scope MCP server(s) may contain personal tokens."
+                                )),
+                                GitExcludeOutcome::NoGitDir => {
+                                    if ws_root.join(".git").exists() {
+                                        scope_warnings.push(format!(
+                                            "Security notice: local-scoped MCP server(s) synced into {rel_str}, which is not listed in .gitignore. Consider adding `{rel_str}` to .gitignore so personal tokens are not committed."
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -619,7 +630,9 @@ pub fn discover_source_inventory(
     let mut plugins_map: BTreeMap<String, String> = BTreeMap::new();
 
     for src_paths in &src_scopes {
-        let include_local = opts.include_local_mcp || src_paths.scope_label == "local";
+        // Claude local-scope MCPs (~/.claude.json projects[<dir>].mcpServers) are active for that
+        // project in Claude, so Project/Local scopes always include them; Global stays opt-in.
+        let include_local = opts.include_local_mcp || !src_paths.is_global;
         let read_opts = AdapterReadOptions {
             include_local_mcp: include_local,
             include_commands: opts.include_commands,
