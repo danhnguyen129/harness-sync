@@ -7,8 +7,9 @@ use serde_yaml::Mapping;
 use walkdir::WalkDir;
 
 use crate::adapters::plugins::{
-    apply_dir_plugins_sync, extract_manifest_metadata, load_plugin_contents_from_dir,
-    stage_claude_plugin, ReadPluginsResult,
+    apply_dir_plugins_sync, extract_manifest_metadata, infer_is_lsp_plugin,
+    inspect_dir_plugin_target, load_plugin_contents_from_dir, stage_claude_plugin,
+    summarize_plugin_dir, ReadPluginsResult,
 };
 use crate::adapters::{
     apply_agent_files_sync, apply_json_mcp_map_merge, discover_legacy_commands_as_skills,
@@ -470,6 +471,27 @@ impl HarnessAdapter for ClaudeAdapter {
         paths: &HarnessPaths,
     ) -> Result<BTreeMap<String, String>, SyncError> {
         let mut out = BTreeMap::new();
+        if !paths.is_global && paths.scope_label == "local" {
+            let cj_path = paths.claude_json.as_deref().unwrap_or(&paths.mcp_file);
+            if !cj_path.is_file() {
+                return Ok(out);
+            }
+            let root = read_json_object_or_empty(cj_path)?;
+            if let (Some(projects), Some(ref local_key)) = (
+                root.get("projects").and_then(|v| v.as_object()),
+                &paths.local_project_key,
+            ) {
+                if let Some((_k, proj_val)) = find_project_entry(projects, local_key) {
+                    if let Some(servers) = proj_val.get("mcpServers").and_then(|v| v.as_object()) {
+                        for (k, v) in servers {
+                            out.insert(k.clone(), hash_bytes(&serde_json::to_vec(v)?));
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
         let target_path = if paths.is_global {
             paths.claude_json.as_deref().unwrap_or(&paths.mcp_file)
         } else {
@@ -880,6 +902,8 @@ impl HarnessAdapter for ClaudeAdapter {
             }
         }
 
+        let mut marketplace_cache: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+
         for (plugin_key, records_val) in plugins_map {
             let Some(records) = records_val.as_array() else {
                 continue;
@@ -927,14 +951,35 @@ impl HarnessAdapter for ClaudeAdapter {
                 .as_deref()
                 .and_then(|p| read_json_object_or_empty(p).ok());
 
-            let (name, version, description, author, homepage, repository, license, keywords) =
+            let (name, version, mut description, author, homepage, repository, license, keywords) =
                 extract_manifest_metadata(manifest_obj.as_ref(), &short_name, record_version);
-            let contents = load_plugin_contents_from_dir(
+            let mut contents = load_plugin_contents_from_dir(
                 &install_path,
                 manifest_obj.as_ref(),
                 opts.include_commands,
             )?;
-            res.warnings.extend(contents.warnings);
+            res.warnings.extend(contents.warnings.clone());
+
+            // Enrich from local marketplace.json (handles `strict: false` LSP plugins like gopls-lsp)
+            let (mp_desc, mp_lsp_servers, mp_has_lsp) = lookup_claude_marketplace_plugin(
+                paths.plugin_marketplaces_dir.as_deref(),
+                marketplace.as_deref(),
+                &short_name,
+                &mut marketplace_cache,
+            );
+            if description.is_none() {
+                description = mp_desc;
+            }
+            if !mp_lsp_servers.is_empty() {
+                let mut merged: BTreeSet<String> = contents.lsp_servers.iter().cloned().collect();
+                merged.extend(mp_lsp_servers);
+                contents.lsp_servers = merged.into_iter().collect();
+            }
+            if mp_has_lsp {
+                contents.is_lsp_plugin = true;
+            }
+            let is_lsp_plugin =
+                infer_is_lsp_plugin(&name, description.as_deref(), &install_path, &contents);
 
             res.plugins.insert(
                 name.clone(),
@@ -957,6 +1002,8 @@ impl HarnessAdapter for ClaudeAdapter {
                     rules_files: contents.rules_files,
                     opencode_plugin_files: contents.opencode_plugin_files,
                     pi_extension_files: contents.pi_extension_files,
+                    lsp_servers: contents.lsp_servers,
+                    is_lsp_plugin,
                     source_warnings: Vec::new(),
                 },
             );
@@ -976,6 +1023,7 @@ impl HarnessAdapter for ClaudeAdapter {
         if is_same_path(&src_paths.plugins_dir, &dst_paths.plugins_dir) {
             return Ok(CategoryReport::default());
         }
+        let existing_names = self.list_target_plugin_names(dst_paths);
         let cache_root = dst_paths.plugins_dir.clone();
         let reg_path = dst_paths.plugin_registry_file.clone();
         let settings_path = dst_paths.plugin_config_file.clone();
@@ -990,6 +1038,8 @@ impl HarnessAdapter for ClaudeAdapter {
 
         apply_dir_plugins_sync(
             plugins,
+            Harness::Claude,
+            &existing_names,
             manifest,
             opts,
             |plugin| {
@@ -1142,6 +1192,110 @@ impl HarnessAdapter for ClaudeAdapter {
         }
         Ok(listed)
     }
+
+    fn inspect_target_plugin(
+        &self,
+        plugin: &CanonicalPlugin,
+        dst_paths: &HarnessPaths,
+        opts: &AdapterWriteOptions,
+    ) -> Result<Option<(PathBuf, bool, String)>, SyncError> {
+        let primary_dir = dst_paths
+            .plugins_dir
+            .join("harness-sync")
+            .join(&plugin.name)
+            .join(&plugin.version);
+
+        let mut cross_source = None;
+        if let Some(ref reg_path) = dst_paths.plugin_registry_file {
+            if let Ok(reg) = read_json_object_or_empty(reg_path) {
+                if let Some(plugins_map) = reg.get("plugins").and_then(|v| v.as_object()) {
+                    for (key, records_val) in plugins_map {
+                        let short = key.split_once('@').map_or(key.as_str(), |(n, _)| n);
+                        if short != plugin.name {
+                            continue;
+                        }
+                        if let Some(records) = records_val.as_array() {
+                            if let Some(rec) =
+                                select_claude_plugin_record_for_scope(records, dst_paths)
+                            {
+                                let ver = rec
+                                    .get("version")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("1.0.0");
+                                let inst_path = rec
+                                    .get("installPath")
+                                    .and_then(|v| v.as_str())
+                                    .map(PathBuf::from);
+                                let sum = match inst_path.as_deref() {
+                                    Some(p) if p.is_dir() => {
+                                        format!("{key} ({})", summarize_plugin_dir(p))
+                                    }
+                                    _ => format!("registered as {key} (v{ver})"),
+                                };
+                                cross_source =
+                                    Some((inst_path.unwrap_or_else(|| reg_path.clone()), sum));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        inspect_dir_plugin_target(plugin, &primary_dir, cross_source, |p, stage| {
+            stage_claude_plugin(p, stage, opts)
+        })
+    }
+}
+
+fn lookup_claude_marketplace_plugin(
+    marketplaces_dir: Option<&Path>,
+    marketplace: Option<&str>,
+    short_name: &str,
+    cache: &mut BTreeMap<String, Vec<Value>>,
+) -> (Option<String>, Vec<String>, bool) {
+    let (Some(mp_dir), Some(mp_name)) = (marketplaces_dir, marketplace) else {
+        return (None, Vec::new(), false);
+    };
+    if !cache.contains_key(mp_name) {
+        let mp_json = mp_dir
+            .join(mp_name)
+            .join(".claude-plugin")
+            .join("marketplace.json");
+        let list = read_json_object_or_empty(&mp_json)
+            .ok()
+            .and_then(|obj| obj.get("plugins").and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default();
+        cache.insert(mp_name.to_string(), list);
+    }
+    let Some(entries) = cache.get(mp_name) else {
+        return (None, Vec::new(), false);
+    };
+    let Some(entry) = entries
+        .iter()
+        .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(short_name))
+    else {
+        return (None, Vec::new(), false);
+    };
+
+    let desc = entry
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut lsp_servers = Vec::new();
+    let mut has_lsp = false;
+    match entry.get("lspServers") {
+        Some(Value::Object(m)) => {
+            has_lsp = true;
+            lsp_servers.extend(m.keys().cloned());
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            has_lsp = true;
+        }
+        _ => {}
+    }
+    (desc, lsp_servers, has_lsp)
 }
 
 fn claude_record_matches_scope(
@@ -2145,6 +2299,9 @@ mod tests {
             cli_skills_dir: None,
             shared_gemini_skills_dir: None,
             workspace_root: None,
+            instructions_file: tmp.path().join(".claude/CLAUDE.md"),
+            instructions_read_candidates: vec![tmp.path().join(".claude/CLAUDE.md")],
+            plugin_marketplaces_dir: None,
         };
         let removed_g = adapter.clear_all_mcp_servers(&global_paths, false).unwrap();
         assert_eq!(removed_g, vec!["global-srv"]);
@@ -2176,6 +2333,9 @@ mod tests {
             cli_skills_dir: None,
             shared_gemini_skills_dir: None,
             workspace_root: Some(proj_a.clone()),
+            instructions_file: proj_a.join("CLAUDE.md"),
+            instructions_read_candidates: vec![proj_a.join("CLAUDE.md")],
+            plugin_marketplaces_dir: None,
         };
         let (eff_file, listed_l, _) = adapter.list_cleanable_mcp_servers(&local_paths).unwrap();
         assert_eq!(eff_file, cj);

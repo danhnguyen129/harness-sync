@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
 
 use crate::adapters::plugins::{
-    apply_dir_plugins_sync, extract_manifest_metadata, load_plugin_contents_from_dir,
-    stage_codex_plugin, ReadPluginsResult,
+    apply_dir_plugins_sync, extract_manifest_metadata, infer_is_lsp_plugin,
+    inspect_dir_plugin_target, load_plugin_contents_from_dir, stage_codex_plugin,
+    summarize_plugin_dir, ReadPluginsResult,
 };
 use crate::adapters::{
     apply_agent_files_sync, discover_standard_skill_dirs, list_cleanable_dir_entries,
@@ -266,6 +267,7 @@ impl HarnessAdapter for CodexAdapter {
                             });
                         }
                         Some(ex_hash) => {
+                            let confirmed = opts.confirmed_overwrites.mcp.contains(name);
                             if ex_hash == desired_hash {
                                 if is_managed && !opts.dry_run {
                                     manifest
@@ -277,7 +279,7 @@ impl HarnessAdapter for CodexAdapter {
                                     action: ItemAction::Unchanged,
                                     detail: None,
                                 });
-                            } else if is_managed || opts.force {
+                            } else if opts.can_overwrite(is_managed, confirmed) {
                                 let mcp_tbl = ensure_mcp_servers_table(&mut doc);
                                 mcp_tbl.insert(name, Item::Table(new_table));
                                 if !opts.dry_run {
@@ -289,12 +291,22 @@ impl HarnessAdapter for CodexAdapter {
                                 report.items.push(ItemOutcome {
                                     name: name.clone(),
                                     action: ItemAction::Updated,
-                                    detail: (!is_managed && opts.force)
-                                        .then(|| "adopted existing entry via --force".to_string()),
+                                    detail: if !is_managed && opts.force {
+                                        Some("adopted existing entry via --force".to_string())
+                                    } else if confirmed
+                                        && (!is_managed || opts.require_explicit_overwrite_confirm)
+                                    {
+                                        Some(
+                                            "overwrote existing MCP server (user confirmed)"
+                                                .to_string(),
+                                        )
+                                    } else {
+                                        None
+                                    },
                                 });
                             } else {
                                 let msg = format!(
-                                    "MCP server '{name}' already exists in {} and is not managed by harness-sync; pass --force to overwrite",
+                                    "MCP server '{name}' already exists in {} and was not confirmed for overwrite; confirm overwrite or pass --force",
                                     paths.mcp_file.display()
                                 );
                                 report.warnings.push(msg.clone());
@@ -622,7 +634,9 @@ impl HarnessAdapter for CodexAdapter {
                         manifest_obj.as_ref(),
                         opts.include_commands,
                     )?;
-                    res.warnings.extend(contents.warnings);
+                    res.warnings.extend(contents.warnings.clone());
+                    let is_lsp_plugin =
+                        infer_is_lsp_plugin(&name, description.as_deref(), &plug_dir, &contents);
                     seen_names.insert(name.clone());
                     res.plugins.insert(
                         name.clone(),
@@ -645,6 +659,8 @@ impl HarnessAdapter for CodexAdapter {
                             rules_files: contents.rules_files,
                             opencode_plugin_files: contents.opencode_plugin_files,
                             pi_extension_files: contents.pi_extension_files,
+                            lsp_servers: contents.lsp_servers,
+                            is_lsp_plugin,
                             source_warnings: Vec::new(),
                         },
                     );
@@ -679,7 +695,9 @@ impl HarnessAdapter for CodexAdapter {
                     manifest_obj.as_ref(),
                     opts.include_commands,
                 )?;
-                res.warnings.extend(contents.warnings);
+                res.warnings.extend(contents.warnings.clone());
+                let is_lsp_plugin =
+                    infer_is_lsp_plugin(&name, description.as_deref(), &plug_dir, &contents);
                 res.plugins.insert(
                     name.clone(),
                     CanonicalPlugin {
@@ -701,6 +719,8 @@ impl HarnessAdapter for CodexAdapter {
                         rules_files: contents.rules_files,
                         opencode_plugin_files: contents.opencode_plugin_files,
                         pi_extension_files: contents.pi_extension_files,
+                        lsp_servers: contents.lsp_servers,
+                        is_lsp_plugin,
                         source_warnings: Vec::new(),
                     },
                 );
@@ -721,6 +741,7 @@ impl HarnessAdapter for CodexAdapter {
         if is_same_path(&src_paths.plugins_dir, &dst_paths.plugins_dir) {
             return Ok(CategoryReport::default());
         }
+        let existing_names = self.list_target_plugin_names(dst_paths);
         let is_global = dst_paths.is_global;
         let plugins_dir = dst_paths.plugins_dir.clone();
         let cfg_path = dst_paths
@@ -730,6 +751,8 @@ impl HarnessAdapter for CodexAdapter {
 
         apply_dir_plugins_sync(
             plugins,
+            Harness::Codex,
+            &existing_names,
             manifest,
             opts,
             |plugin| {
@@ -900,6 +923,63 @@ impl HarnessAdapter for CodexAdapter {
         }
 
         Ok(listed)
+    }
+
+    fn inspect_target_plugin(
+        &self,
+        plugin: &CanonicalPlugin,
+        dst_paths: &HarnessPaths,
+        opts: &AdapterWriteOptions,
+    ) -> Result<Option<(PathBuf, bool, String)>, SyncError> {
+        let primary_dir = if dst_paths.is_global {
+            dst_paths
+                .plugins_dir
+                .join("harness-sync")
+                .join(&plugin.name)
+                .join(&plugin.version)
+        } else {
+            dst_paths.plugins_dir.join(&plugin.name)
+        };
+
+        let mut cross_source = None;
+        let cfg_path = dst_paths
+            .plugin_config_file
+            .as_deref()
+            .unwrap_or(&dst_paths.mcp_file);
+        if cfg_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(cfg_path) {
+                if let Ok(doc) = raw.parse::<DocumentMut>() {
+                    if let Some(tbl) = doc.get("plugins").and_then(|v| v.as_table()) {
+                        for (k, _) in tbl.iter() {
+                            let (short, mp) = match k.split_once('@') {
+                                Some((n, m)) => (n, Some(m)),
+                                None => (k, None),
+                            };
+                            if short == plugin.name && !mp.is_some_and(is_codex_builtin_marketplace)
+                            {
+                                let summary_path = resolve_codex_plugin_dir(dst_paths, short, mp);
+                                let (p, sum) = match summary_path {
+                                    Some((dir, _)) => {
+                                        let s = summarize_plugin_dir(&dir);
+                                        (dir, format!("{k} ({s})"))
+                                    }
+                                    None => (
+                                        cfg_path.to_path_buf(),
+                                        format!("registered as {k} in config.toml"),
+                                    ),
+                                };
+                                cross_source = Some((p, sum));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        inspect_dir_plugin_target(plugin, &primary_dir, cross_source, |p, stage| {
+            stage_codex_plugin(p, stage, opts)
+        })
     }
 }
 
@@ -1548,6 +1628,9 @@ mod tests {
             cli_skills_dir: None,
             shared_gemini_skills_dir: None,
             workspace_root: None,
+            instructions_file: codex_home.join("AGENTS.md"),
+            instructions_read_candidates: vec![codex_home.join("AGENTS.md")],
+            plugin_marketplaces_dir: None,
         };
 
         let adapter = CodexAdapter;

@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 use serde_yaml::Mapping;
 
 use crate::adapters::plugins::{
-    apply_dir_plugins_sync, extract_manifest_metadata, load_plugin_contents_from_dir,
-    stage_pi_plugin, ReadPluginsResult,
+    apply_dir_plugins_sync, extract_manifest_metadata, infer_is_lsp_plugin,
+    inspect_dir_plugin_target, load_plugin_contents_from_dir, stage_pi_plugin, ReadPluginsResult,
 };
 use crate::adapters::{
     apply_agent_files_sync, apply_json_mcp_map_merge, discover_legacy_commands_as_skills,
@@ -472,7 +472,9 @@ impl HarnessAdapter for PiAdapter {
                 manifest_obj.as_ref(),
                 opts.include_commands,
             )?;
-            res.warnings.extend(contents.warnings);
+            res.warnings.extend(contents.warnings.clone());
+            let is_lsp_plugin =
+                infer_is_lsp_plugin(&name, description.as_deref(), &pkg_dir, &contents);
             res.plugins.insert(
                 name.clone(),
                 CanonicalPlugin {
@@ -494,6 +496,8 @@ impl HarnessAdapter for PiAdapter {
                     rules_files: contents.rules_files,
                     opencode_plugin_files: contents.opencode_plugin_files,
                     pi_extension_files: contents.pi_extension_files,
+                    lsp_servers: contents.lsp_servers,
+                    is_lsp_plugin,
                     source_warnings: Vec::new(),
                 },
             );
@@ -513,10 +517,13 @@ impl HarnessAdapter for PiAdapter {
         if is_same_path(&src_paths.plugins_dir, &dst_paths.plugins_dir) {
             return Ok(CategoryReport::default());
         }
+        let existing_names = self.list_target_plugin_names(dst_paths);
         let plugins_dir = dst_paths.plugins_dir.clone();
         let settings_path = dst_paths.plugin_config_file.clone();
         apply_dir_plugins_sync(
             plugins,
+            Harness::Pi,
+            &existing_names,
             manifest,
             opts,
             |plugin| {
@@ -586,6 +593,18 @@ impl HarnessAdapter for PiAdapter {
             }
         }
         Ok(names)
+    }
+
+    fn inspect_target_plugin(
+        &self,
+        plugin: &CanonicalPlugin,
+        dst_paths: &HarnessPaths,
+        opts: &AdapterWriteOptions,
+    ) -> Result<Option<(PathBuf, bool, String)>, SyncError> {
+        let target_dir = dst_paths.plugins_dir.join(&plugin.name);
+        inspect_dir_plugin_target(plugin, &target_dir, None, |p, stage| {
+            stage_pi_plugin(p, stage, opts)
+        })
     }
 }
 
