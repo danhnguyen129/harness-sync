@@ -154,6 +154,21 @@ def parse_existing_tags_arg(raw: str | None) -> set[str]:
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
+def resolve_current_version(
+    cargo_version: str, existing_tags: set[str] | None
+) -> str:
+    """Return max(Cargo.toml version, highest stable semver Git tag)."""
+    best = parse_semver(cargo_version)
+    if existing_tags:
+        for tag in existing_tags:
+            m = BRANCH_HOTFIX_RE.match(tag.strip())
+            if m:
+                cand = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                if cand > best:
+                    best = cand
+    return format_semver(best)
+
+
 def detect_release(
     *,
     current_version: str,
@@ -164,7 +179,8 @@ def detect_release(
     commit_message: str = "",
     existing_tags: set[str] | None = None,
 ) -> dict[str, object]:
-    current_tuple = parse_semver(current_version)
+    effective_current = resolve_current_version(current_version, existing_tags)
+    current_tuple = parse_semver(effective_current)
     clean_bump = bump.strip().lower()
     clean_branch = branch.strip()
     clean_msg = commit_message.strip()
@@ -182,7 +198,7 @@ def detect_release(
         return {
             "should_release": should_release,
             "bump_type": bump_type,
-            "current_version": current_version,
+            "current_version": effective_current,
             "next_version": next_version,
             "tag": tag,
             "reason": reason,
@@ -424,16 +440,25 @@ def run_self_test() -> None:
     assert manual["should_release"] is True
     assert manual["next_version"] == "1.1.1"
 
-    # 4. Duplicate tag rejection & invalid explicit version rejection
+    # 4. Existing tag awareness & invalid explicit version rejection
+    auto_advanced = detect_release(
+        current_version="1.0.0",
+        branch="release/1.1.0",
+        existing_tags={"v1.0.0", "v1.1.0"},
+    )
+    assert auto_advanced["current_version"] == "1.1.0"
+    assert auto_advanced["next_version"] == "1.2.0"
+
     try:
         detect_release(
             current_version="1.0.0",
-            branch="release/1.1.0",
+            bump="release",
+            explicit_version="1.1.0",
             existing_tags={"v1.0.0", "v1.1.0"},
         )
-        raise AssertionError("expected duplicate tag failure")
+        raise AssertionError("expected non-increasing explicit version failure vs existing tag")
     except ValueError as err:
-        assert "already exists" in str(err)
+        assert "strictly greater" in str(err)
 
     try:
         detect_release(
@@ -497,6 +522,54 @@ def run_self_test() -> None:
     assert extract_pr_metadata(
         "[]", "Merge pull request #6 from danhnguyen129/hotfix/fix-sync\n\ndetails"
     ) == ("hotfix/fix-sync", "")
+
+    # 7. Multi-release progression from fixed Cargo.toml=0.1.0 using Git tags baseline
+    r1 = detect_release(
+        current_version="0.1.0", branch="release/v1.0.0", existing_tags=set()
+    )
+    assert (r1["current_version"], r1["next_version"], r1["tag"]) == (
+        "0.1.0",
+        "1.0.0",
+        "v1.0.0",
+    )
+    r2 = detect_release(
+        current_version="0.1.0", branch="release/next", existing_tags={"v1.0.0"}
+    )
+    assert (r2["current_version"], r2["next_version"], r2["tag"]) == (
+        "1.0.0",
+        "1.1.0",
+        "v1.1.0",
+    )
+    r3 = detect_release(
+        current_version="0.1.0",
+        branch="hotfix/fix-bug",
+        existing_tags={"v1.0.0", "v1.1.0"},
+    )
+    assert (r3["current_version"], r3["next_version"], r3["tag"]) == (
+        "1.1.0",
+        "1.1.1",
+        "v1.1.1",
+    )
+    r4 = detect_release(
+        current_version="0.1.0",
+        branch="hotfix/fix-2",
+        existing_tags={"v1.0.0", "v1.1.0", "v1.1.1"},
+    )
+    assert (r4["current_version"], r4["next_version"], r4["tag"]) == (
+        "1.1.1",
+        "1.1.2",
+        "v1.1.2",
+    )
+    r5 = detect_release(
+        current_version="0.1.0",
+        branch="release/next",
+        existing_tags={"v1.0.0", "v1.1.0", "v1.1.1", "v1.1.2"},
+    )
+    assert (r5["current_version"], r5["next_version"], r5["tag"]) == (
+        "1.1.2",
+        "1.2.0",
+        "v1.2.0",
+    )
 
     print("version_bump.py --self-test: all assertions passed!")
 

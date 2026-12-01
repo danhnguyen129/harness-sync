@@ -22,7 +22,7 @@ pub const BINARY_FILE_NAME: &str = "harness-sync.exe";
 #[cfg(not(windows))]
 pub const BINARY_FILE_NAME: &str = "harness-sync";
 
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = env!("HARNESS_SYNC_EFFECTIVE_VERSION");
 pub const CLI_VERSION: &str = env!("HARNESS_SYNC_VERSION_STRING");
 
 const ENV_GIT_SHA: &str = env!("HARNESS_SYNC_GIT_SHA");
@@ -592,10 +592,27 @@ fn tail_lines(text: &str, max_lines: usize) -> String {
     }
 }
 
+/// Choose the reported built version as the higher SemVer of the cloned
+/// `Cargo.toml` package version and the matching release tag (if any).
+pub fn resolve_built_version(
+    manifest_version: Option<&str>,
+    matching_tag: Option<&str>,
+) -> Option<String> {
+    let manifest_ver = manifest_version.and_then(SemVer::parse_from_output);
+    let tag_ver = matching_tag.and_then(parse_semver_tag);
+    match (manifest_ver, tag_ver) {
+        (Some(m), Some(t)) => Some(m.max(t).to_string()),
+        (Some(m), None) => Some(m.to_string()),
+        (None, Some(t)) => Some(t.to_string()),
+        (None, None) => None,
+    }
+}
+
 fn build_release_binary(
     clone_dir: &Path,
     cargo_bin: &Path,
     child_path: Option<&OsStr>,
+    release_version: Option<&str>,
 ) -> Result<PathBuf, SyncError> {
     let mut cmd = Command::new(cargo_bin);
     cmd.current_dir(clone_dir);
@@ -606,6 +623,9 @@ fn build_release_binary(
     cmd.args(["--bin", BINARY_NAME]);
     if let Some(p) = child_path {
         cmd.env("PATH", p);
+    }
+    if let Some(ver) = release_version {
+        cmd.env("HARNESS_SYNC_RELEASE_VERSION", ver);
     }
 
     let output = cmd.output().map_err(|err| {
@@ -818,12 +838,24 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport, SyncError> {
     }
     clone_repo(&opts.repo_url, &target.ref_name, &clone_dir)?;
 
-    let new_version = read_manifest_package_version(&clone_dir)?;
+    let manifest_version = read_manifest_package_version(&clone_dir)?;
+    let tag_ver = target
+        .matching_tag
+        .as_deref()
+        .and_then(parse_semver_tag)
+        .map(|v| v.to_string());
+    let new_version =
+        resolve_built_version(manifest_version.as_deref(), target.matching_tag.as_deref());
 
     if show_progress {
         eprintln!("==> Building {BINARY_NAME} in release mode (this may take a moment)...");
     }
-    let built_bin = build_release_binary(&clone_dir, &cargo_bin, merged_path.as_deref())?;
+    let built_bin = build_release_binary(
+        &clone_dir,
+        &cargo_bin,
+        merged_path.as_deref(),
+        tag_ver.as_deref(),
+    )?;
 
     if show_progress {
         eprintln!("==> Installing to {}...", install_path.display());
@@ -1059,5 +1091,26 @@ dddddddddddddddddddddddddddddddddddddddd\trefs/tags/v0.3.0
             PathBuf::from("/Users/dev/.cargo/bin").join(BINARY_FILE_NAME)
         );
         assert!(cargo_fallback.1.is_some());
+    }
+
+    #[test]
+    fn resolves_built_version_preferring_higher_semver_between_manifest_and_tag() {
+        assert_eq!(
+            resolve_built_version(Some("0.1.0"), Some("v1.0.0")).as_deref(),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            resolve_built_version(Some("0.4.0"), None).as_deref(),
+            Some("0.4.0")
+        );
+        assert_eq!(
+            resolve_built_version(Some("1.2.0"), Some("v1.1.0")).as_deref(),
+            Some("1.2.0")
+        );
+        assert_eq!(
+            resolve_built_version(None, Some("v1.1.1")).as_deref(),
+            Some("1.1.1")
+        );
+        assert_eq!(resolve_built_version(None, None), None);
     }
 }
