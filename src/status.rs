@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::{adapter_for, list_skill_dir_names, AdapterReadOptions, AdapterWriteOptions};
+use crate::adapters::plugins::{check_plugin_compatibility, PluginCompatibility};
+use crate::adapters::{
+    adapter_for, list_skill_dir_names, AdapterReadOptions, AdapterWriteOptions, ConfirmedOverwrites,
+};
 use crate::cli::{Category, SyncOptions};
 use crate::error::SyncError;
 use crate::fs_utils::{hash_bytes, hash_directory_with_override, is_same_path};
@@ -56,6 +59,8 @@ pub struct ScopeStatusReport {
     pub mcp: Vec<StatusEntry>,
     #[serde(default)]
     pub plugins: Vec<StatusEntry>,
+    #[serde(default)]
+    pub instructions: Vec<StatusEntry>,
     pub shadowed_cli_skills: Vec<ShadowWarning>,
     pub hints: Vec<String>,
 }
@@ -159,6 +164,8 @@ pub fn run_status_with_overrides(
             raw_skills: opts.raw_skills,
             opencode_schema: effective_oc_schema,
             assume_empty_target: false,
+            confirmed_overwrites: ConfirmedOverwrites::default(),
+            require_explicit_overwrite_confirm: false,
         };
 
         for (src_paths, dst_paths) in pairs {
@@ -377,15 +384,30 @@ pub fn run_status_with_overrides(
                 let loaded = src_adapter.read_plugins(&src_paths, &read_opts)?;
                 let target_plugin_names = dst_adapter.list_target_plugin_names(&dst_paths);
 
-                for name in loaded.plugins.keys() {
+                for (name, plugin) in &loaded.plugins {
+                    if let PluginCompatibility::Incompatible { reason } =
+                        check_plugin_compatibility(plugin, target)
+                    {
+                        plugin_entries.push(StatusEntry {
+                            name: name.clone(),
+                            state: SyncState::Unsupported,
+                            note: Some(reason),
+                        });
+                        continue;
+                    }
                     let is_managed = manifest.plugins.contains_key(name);
-                    let exists = target_plugin_names.contains(name);
-                    let state = if !exists {
-                        SyncState::Unsynced
-                    } else if is_managed {
-                        SyncState::Synced
-                    } else {
-                        SyncState::ConflictNative
+                    let inspected =
+                        dst_adapter.inspect_target_plugin(plugin, &dst_paths, &write_opts)?;
+                    let state = match inspected {
+                        None => SyncState::Unsynced,
+                        Some((_, true, _)) => SyncState::Synced,
+                        Some((_, false, _)) => {
+                            if is_managed {
+                                SyncState::OutOfDate
+                            } else {
+                                SyncState::ConflictNative
+                            }
+                        }
                     };
                     plugin_entries.push(StatusEntry {
                         name: name.clone(),
@@ -405,6 +427,71 @@ pub fn run_status_with_overrides(
                     };
                     plugin_entries.push(StatusEntry {
                         name,
+                        state,
+                        note: None,
+                    });
+                }
+            }
+
+            // --- Instructions (`CLAUDE.md` <-> `AGENTS.md`) ---
+            let mut instructions_entries = Vec::new();
+            if opts.has_category(Category::Instructions) {
+                let loaded = src_adapter.read_instructions(&src_paths)?;
+                let dst_file = &dst_paths.instructions_file;
+                let dst_name = dst_file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("AGENTS.md")
+                    .to_string();
+
+                for (src_name, instr) in &loaded.instructions {
+                    let display_name = if src_name == &dst_name {
+                        dst_name.clone()
+                    } else {
+                        format!("{src_name} -> {dst_name}")
+                    };
+                    if is_same_path(&instr.source_path, dst_file) {
+                        instructions_entries.push(StatusEntry {
+                            name: display_name,
+                            state: SyncState::Synced,
+                            note: Some("shared instructions file".to_string()),
+                        });
+                        continue;
+                    }
+                    let is_managed = manifest.instructions.contains_key(&dst_name);
+                    let state = if !dst_file.is_file() {
+                        SyncState::Unsynced
+                    } else {
+                        let desired_hash = hash_bytes(instr.content.as_bytes());
+                        let existing_hash = hash_bytes(
+                            &fs::read(dst_file).map_err(|e| SyncError::io(dst_file, e))?,
+                        );
+                        if existing_hash == desired_hash {
+                            SyncState::Synced
+                        } else if is_managed {
+                            SyncState::OutOfDate
+                        } else {
+                            SyncState::ConflictNative
+                        }
+                    };
+                    instructions_entries.push(StatusEntry {
+                        name: display_name,
+                        state,
+                        note: None,
+                    });
+                }
+
+                if loaded.instructions.is_empty()
+                    && dst_file.is_file()
+                    && !is_same_path(&src_paths.instructions_file, dst_file)
+                {
+                    let state = if manifest.instructions.contains_key(&dst_name) {
+                        SyncState::OrphanedManaged
+                    } else {
+                        SyncState::NativeOnly
+                    };
+                    instructions_entries.push(StatusEntry {
+                        name: dst_name,
                         state,
                         note: None,
                     });
@@ -451,6 +538,7 @@ pub fn run_status_with_overrides(
                 agents: agents_entries,
                 mcp: mcp_entries,
                 plugins: plugin_entries,
+                instructions: instructions_entries,
                 shadowed_cli_skills,
                 hints,
             });

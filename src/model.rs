@@ -256,6 +256,15 @@ pub struct CanonicalMcpServer {
     pub source_warnings: Vec<String>,
 }
 
+/// Canonical intermediate representation of a harness instruction / rules file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalInstruction {
+    pub name: String,
+    pub source_path: PathBuf,
+    pub content: String,
+    pub source_warnings: Vec<String>,
+}
+
 /// Canonical intermediate representation of an installed plugin bundle.
 #[derive(Debug, Clone)]
 pub struct CanonicalPlugin {
@@ -277,6 +286,8 @@ pub struct CanonicalPlugin {
     pub rules_files: Vec<PathBuf>,
     pub opencode_plugin_files: Vec<PathBuf>,
     pub pi_extension_files: Vec<PathBuf>,
+    pub lsp_servers: Vec<String>,
+    pub is_lsp_plugin: bool,
     pub source_warnings: Vec<String>,
 }
 

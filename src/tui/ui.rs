@@ -4,9 +4,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 
-use crate::cli::Scope;
+use crate::cli::{Category, Scope};
 use crate::model::Harness;
 use crate::output::format_clean_confirm_notice;
+use crate::sync::DuplicateKind;
 use crate::tui::app::{App, HarnessFocus, ItemTab, Screen, ALL_SCOPES};
 use crate::versions::VersionCheckStatus;
 
@@ -31,6 +32,10 @@ pub fn render(frame: &mut Frame, app: &App) {
         Screen::CleanConfirm => {
             render_review_screen(frame, app, chunks[1]);
             render_clean_confirm_modal(frame, app, area);
+        }
+        Screen::DuplicateConfirm => {
+            render_review_screen(frame, app, chunks[1]);
+            render_duplicate_confirm_modal(frame, app, area);
         }
         Screen::Result => render_result_screen(frame, app, chunks[1]),
     }
@@ -321,7 +326,7 @@ fn render_items_screen(frame: &mut Frame, app: &App, area: Rect) {
                 .title(format!(
                     "Select Items from {} ({}) — Tab/←/→ switch category",
                     app.source.display_name(),
-                    app.inventory_root.display()
+                    abbreviate_home(&app.inventory_root, &app.overrides)
                 ))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan)),
@@ -394,6 +399,21 @@ fn render_items_screen(frame: &mut Frame, app: &App, area: Rect) {
                 .iter()
                 .map(|&idx| {
                     let it = &all_items[idx];
+                    if !it.selectable {
+                        let reason = it
+                            .unsupported_reason
+                            .as_deref()
+                            .unwrap_or("not supported by target harness(es)");
+                        return ListItem::new(Line::from(vec![
+                            Span::styled("[-] ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                format!("{:<26} ", it.name),
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                            Span::styled("[ignored] ", Style::default().fg(Color::Yellow)),
+                            Span::styled(reason.to_string(), Style::default().fg(Color::DarkGray)),
+                        ]));
+                    }
                     let (check_sym, check_style) = if it.checked {
                         (
                             "[x] ",
@@ -409,11 +429,28 @@ fn render_items_screen(frame: &mut Frame, app: &App, area: Rect) {
                     } else {
                         Style::default().fg(Color::DarkGray)
                     };
-                    ListItem::new(Line::from(vec![
+                    let mut spans = vec![
                         Span::styled(check_sym, check_style),
-                        Span::styled(format!("{:<28} ", it.name), name_style),
-                        Span::styled(it.detail.clone(), Style::default().fg(Color::Gray)),
-                    ]))
+                        Span::styled(format!("{:<26} ", it.name), name_style),
+                    ];
+                    if let Some(ref dup) = it.duplicate_badge {
+                        let dup_color = if dup.starts_with("[DUP:") {
+                            Color::Red
+                        } else if dup.starts_with("[UPDATE:") {
+                            Color::Yellow
+                        } else {
+                            Color::Cyan
+                        };
+                        spans.push(Span::styled(
+                            format!("{dup} "),
+                            Style::default().fg(dup_color).add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    spans.push(Span::styled(
+                        it.detail.clone(),
+                        Style::default().fg(Color::Gray),
+                    ));
+                    ListItem::new(Line::from(spans))
                 })
                 .collect();
 
@@ -436,8 +473,18 @@ fn render_items_screen(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     // Hint / notice bar
-    let hint_text = if let Some(ref hint) = app.home_local_mcp_hint {
+    let hint_text = if app.item_tab == ItemTab::Plugins && app.incompatible_plugins_count > 0 {
+        format!(
+            "Ignored {} harness-specific plugin(s) ([-] cannot be ticked — unsupported by target harness(es))",
+            app.incompatible_plugins_count
+        )
+    } else if let Some(ref hint) = app.home_local_mcp_hint {
         format!("Hint: {hint}")
+    } else if app.duplicate_conflict_count > 0 {
+        format!(
+            "Detected {} duplicate/existing item(s) ([DUP]/[UPDATE]) — review & confirm modal will open before overwriting",
+            app.duplicate_conflict_count
+        )
     } else if !app.inventory_warnings.is_empty() {
         format!(
             "Notice ({}): {}",
@@ -451,7 +498,10 @@ fn render_items_screen(frame: &mut Frame, app: &App, area: Rect) {
             if app.include_disabled_plugins { "ON" } else { "OFF" }
         )
     };
-    let hint_color = if app.home_local_mcp_hint.is_some() {
+    let hint_color = if app.home_local_mcp_hint.is_some()
+        || (app.item_tab == ItemTab::Plugins && app.incompatible_plugins_count > 0)
+        || app.duplicate_conflict_count > 0
+    {
         Color::Yellow
     } else {
         Color::Gray
@@ -567,10 +617,12 @@ fn render_review_screen(frame: &mut Frame, app: &App, area: Rect) {
         let items = app.items_for_tab(tab);
         let ticked: Vec<&str> = items
             .iter()
-            .filter(|i| i.checked)
+            .filter(|i| i.checked && i.selectable)
             .map(|i| i.name.as_str())
             .collect();
-        let preview = if ticked.is_empty() {
+        let selectable_total = items.iter().filter(|i| i.selectable).count();
+        let ignored_count = items.len().saturating_sub(selectable_total);
+        let mut preview = if ticked.is_empty() {
             "(none)".to_string()
         } else if ticked.len() <= 6 {
             ticked.join(", ")
@@ -581,9 +633,12 @@ fn render_review_screen(frame: &mut Frame, app: &App, area: Rect) {
                 ticked.len() - 6
             )
         };
+        if ignored_count > 0 {
+            preview.push_str(&format!("  [{ignored_count} incompatible ignored]"));
+        }
         lines.push(Line::from(vec![
             Span::styled(
-                format!("    - {:<12}: ", tab.label()),
+                format!("    - {:<13}: ", tab.label()),
                 Style::default().fg(Color::Gray),
             ),
             Span::styled(
@@ -678,6 +733,25 @@ fn render_review_screen(frame: &mut Frame, app: &App, area: Rect) {
                 }
             }
         }
+    }
+
+    if app.incompatible_plugins_count > 0 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  i {} incompatible plugin(s) (e.g. LSP/hooks-only) are ignored and non-tickable for selected target(s).",
+                app.incompatible_plugins_count
+            ),
+            Style::default().fg(Color::Cyan),
+        )));
+    }
+    if !app.force && !app.clean && app.duplicate_conflict_count > 0 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  ! {} duplicate/existing item(s) detected in target(s) — confirmation modal will open before overwriting.",
+                app.duplicate_conflict_count
+            ),
+            Style::default().fg(Color::Yellow),
+        )));
     }
 
     if app.total_ticked_items() == 0 && !app.clean && !app.prune {
@@ -784,6 +858,215 @@ fn render_clean_confirm_modal(frame: &mut Frame, app: &App, full_area: Rect) {
     frame.render_widget(modal, popup_area);
 }
 
+fn render_duplicate_confirm_modal(frame: &mut Frame, app: &App, full_area: Rect) {
+    let popup_area = centered_rect(92, 86, full_area);
+    frame.render_widget(Clear, popup_area);
+
+    let approved = app
+        .duplicate_entries
+        .iter()
+        .filter(|e| e.approve_overwrite)
+        .count();
+    let total = app.duplicate_entries.len();
+
+    let outer = Block::default()
+        .title(format!(
+            " Review Duplicate / Existing Items ({approved}/{total} confirmed to overwrite) "
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = outer.inner(popup_area);
+    frame.render_widget(outer, popup_area);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(5),
+            Constraint::Length(7),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+
+    let banner = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " Existing target items differ from source. ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "Tick [x] to overwrite, leave [ ] to skip and preserve existing target.",
+            Style::default().fg(Color::Gray),
+        ),
+    ]));
+    frame.render_widget(banner, sections[0]);
+
+    let list_items: Vec<ListItem> = app
+        .duplicate_entries
+        .iter()
+        .map(|entry| {
+            let (check_sym, check_style) = if entry.approve_overwrite {
+                (
+                    "[x] ",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                ("[ ] ", Style::default().fg(Color::DarkGray))
+            };
+            let cat_str = match entry.item.category {
+                Category::Skills => "skill",
+                Category::Agents => "agent",
+                Category::Mcp => "mcp",
+                Category::Plugins => "plugin",
+                Category::Instructions => "instr",
+            };
+            let (kind_tag, kind_color) = match entry.item.kind {
+                DuplicateKind::UnmanagedConflict => ("CONFLICT", Color::Red),
+                DuplicateKind::ManagedModified => ("MODIFIED", Color::Yellow),
+                DuplicateKind::Identical => ("IDENTICAL", Color::Cyan),
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(check_sym, check_style),
+                Span::styled(
+                    format!("[{:<8}] ", entry.item.target.id()),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::styled(
+                    format!("[{cat_str:<6}] "),
+                    Style::default().fg(Color::Magenta),
+                ),
+                Span::styled(
+                    format!("{:<24} ", entry.item.display_name),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{kind_tag:<9} "),
+                    Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    abbreviate_home(&entry.item.target_path, &app.overrides),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect();
+
+    let mut list_state = ListState::default();
+    if !app.duplicate_entries.is_empty() {
+        list_state.select(Some(app.duplicate_cursor));
+    }
+    let list = List::new(list_items)
+        .block(
+            Block::default()
+                .title(" Colliding Items (Space: toggle  a: all  x: skip all) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .highlight_style(highlight_style(true))
+        .highlight_symbol("> ");
+    frame.render_stateful_widget(list, sections[1], &mut list_state);
+
+    let detail_lines = if let Some(entry) = app.duplicate_entries.get(app.duplicate_cursor) {
+        let action_span = if entry.approve_overwrite {
+            Span::styled(
+                "OVERWRITE existing target with source",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                "SKIP (preserve existing target file/config)",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )
+        };
+        vec![
+            Line::from(vec![
+                Span::styled("  Target  : ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    format!(
+                        "{} ({}) — {}",
+                        entry.item.target.display_name(),
+                        entry.item.scope,
+                        abbreviate_home(&entry.item.target_path, &app.overrides)
+                    ),
+                    Style::default().fg(Color::White),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("  Source  : ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    entry.item.source_summary.clone(),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("  Existing: ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    entry.item.target_summary.clone(),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("  Action  : ", Style::default().fg(Color::Gray)),
+                action_span,
+            ]),
+        ]
+    } else {
+        vec![Line::raw("  (no duplicate items)")]
+    };
+    let preview = Paragraph::new(detail_lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .title(" Selected Item Diff Preview ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
+    frame.render_widget(preview, sections[2]);
+
+    let actions = Paragraph::new(Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            " [Space] Toggle ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            " [a] Overwrite All ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            " [x] Skip All ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            " [Enter / y] Apply & Sync ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(" [Esc] Back ", Style::default().fg(Color::Gray)),
+    ]));
+    frame.render_widget(actions, sections[3]);
+}
+
 fn render_result_screen(frame: &mut Frame, app: &App, area: Rect) {
     let border_color = if app.result_is_error {
         Color::Red
@@ -817,7 +1100,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             "Tab/←/→: switch panel  ↑/↓: move  Space: select/tick  a/x: all/none targets  e: edit path  Enter: next  1-4: jump  q: quit"
         }
         Screen::Items => {
-            "Tab/←/→: category  ↑/↓: move  Space: tick  a/x: all/none  A: all tabs  /: filter  L: local-mcp  D: disabled-plugins  Enter: next  q: quit"
+            "Tab/←/→: tab  ↑/↓: move  Space: tick  a/x: all/none  A: all tabs  /: filter  L: local-mcp  D: disabled-plugins  Enter: next  q: quit"
         }
         Screen::Options => {
             "↑/↓: move  Space: toggle/cycle  Enter: review  Backspace: back  1-4: jump  q: quit"
@@ -827,6 +1110,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         }
         Screen::CleanConfirm => {
             "y: confirm wipe & sync for this harness  n/Enter: skip this harness (default No)  Esc: cancel"
+        }
+        Screen::DuplicateConfirm => {
+            "↑/↓: move  Space: toggle overwrite  a: overwrite all  x: skip all  Enter/y: apply & sync  Esc: back"
         }
         Screen::Result => {
             "↑/↓/PgUp/PgDn/Home/End: scroll  Enter/b: back to review  q/Esc: quit"
@@ -881,6 +1167,32 @@ fn badge(text: &str, color: Color) -> Span<'static> {
             .bg(color)
             .add_modifier(Modifier::BOLD),
     )
+}
+
+fn abbreviate_home(path: &std::path::Path, overrides: &crate::paths::PathOverrides) -> String {
+    let raw = path.to_string_lossy().to_string();
+    let home_opt = overrides.home_dir.clone().or_else(dirs::home_dir);
+    if let Some(home) = home_opt {
+        let h = home.to_string_lossy().to_string();
+        if let Some(rest) = raw.strip_prefix(&h) {
+            return if rest.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~{rest}")
+            };
+        }
+        if let Ok(canon) = std::fs::canonicalize(&home) {
+            let c = canon.to_string_lossy().to_string();
+            if let Some(rest) = raw.strip_prefix(&c) {
+                return if rest.is_empty() {
+                    "~".to_string()
+                } else {
+                    format!("~{rest}")
+                };
+            }
+        }
+    }
+    raw
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -941,12 +1253,45 @@ mod tests {
             "---\nname: demo-skill\ndescription: Demo skill\n---\nHello\n",
         )
         .unwrap();
+        fs::write(
+            claude_home.join("CLAUDE.md"),
+            "# Claude Global Instructions\nKeep code modular.\n",
+        )
+        .unwrap();
+        // Add an LSP plugin (`go-lang-lsp`) that is unsupported in AGY
+        let lsp_dir = claude_home.join("plugins/cache/example-marketplace/go-lang-lsp/1.0.0");
+        fs::create_dir_all(&lsp_dir).unwrap();
+        fs::write(
+            lsp_dir.join("README.md"),
+            "# go-lang-lsp\nGo language server.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(claude_home.join("plugins")).unwrap();
+        fs::write(
+            claude_home.join("plugins/installed_plugins.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "go-lang-lsp@example-marketplace": [{
+                        "scope": "user",
+                        "installPath": lsp_dir.to_string_lossy(),
+                        "version": "1.0.0"
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let agy_global = home.join(".gemini/config");
+        fs::create_dir_all(&agy_global).unwrap();
+        fs::write(agy_global.join("AGENTS.md"), "# Existing AGY Rules\n").unwrap();
 
         let overrides = PathOverrides {
             home_dir: Some(home.clone()),
             claude_home: Some(claude_home),
             claude_json: Some(home.join(".claude.json")),
-            agy_global_dir: Some(home.join(".gemini/config")),
+            agy_global_dir: Some(agy_global),
             agy_cli_dir: Some(home.join(".gemini/antigravity-cli")),
             codex_home: Some(home.join(".codex")),
             codex_skills_dir: Some(home.join(".agents/skills")),
@@ -967,14 +1312,22 @@ mod tests {
         let mut app = App::new(opts, overrides);
 
         // 1. Harnesses
-        let s1 = render_to_string(&app, 120, 36);
+        let s1 = render_to_string(&app, 136, 30);
         assert!(s1.contains("Source Harness"));
         assert!(s1.contains("Target Harness"));
 
-        // 2. Items (compact 80x24 too!)
+        // 2. Items (compact 80x24 too, plus Plugins & Instructions tabs!)
         app.screen = Screen::Items;
         let s2 = render_to_string(&app, 80, 24);
         assert!(s2.contains("demo-skill"));
+        app.item_tab = ItemTab::Plugins;
+        let s2_plug = render_to_string(&app, 136, 30);
+        assert!(s2_plug.contains("go-lang-lsp"));
+        assert!(s2_plug.contains("[ignored]"));
+        app.item_tab = ItemTab::Instructions;
+        let s2_instr = render_to_string(&app, 136, 30);
+        assert!(s2_instr.contains("CLAUDE.md"));
+        assert!(s2_instr.contains("[DUP: agy]"));
 
         // 3. Options
         app.screen = Screen::Options;
@@ -983,16 +1336,28 @@ mod tests {
 
         // 4. Review
         app.screen = Screen::Review;
-        let s4 = render_to_string(&app, 100, 30);
+        let s4 = render_to_string(&app, 136, 30);
         assert!(s4.contains("Review & Sync"));
+        assert!(s4.contains("Instructions"));
 
-        // 5. CleanConfirm modal
+        // 5. DuplicateConfirm modal (when clean is disabled and duplicate exists)
+        app.clean = false;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::DuplicateConfirm);
+        let s_dup = render_to_string(&app, 136, 30);
+        assert!(s_dup.contains("Review Duplicate / Existing Items"));
+        assert!(s_dup.contains("CLAUDE.md -> AGENTS.md"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Review);
+
+        // 6. CleanConfirm modal
+        app.clean = true;
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.screen, Screen::CleanConfirm);
         let s5 = render_to_string(&app, 100, 30);
         assert!(s5.contains("Confirm Force-Clean"));
 
-        // 6. Result (skip clean -> cancelled result)
+        // 7. Result (skip clean -> cancelled result)
         app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         assert_eq!(app.screen, Screen::Result);
         let s6 = render_to_string(&app, 100, 30);

@@ -1,9 +1,10 @@
 use crate::adapters::{HarnessCleanPlan, ScopeCleanReport};
+use crate::cli::Category;
 use crate::model::{CategoryReport, ItemAction};
 use crate::status::{
     DiagnosticSeverity, DoctorReport, StatusEntry, StatusReport, SyncState, VersionsReport,
 };
-use crate::sync::SyncReport;
+use crate::sync::{DuplicateItem, DuplicateKind, HarnessDuplicatePlan, SyncReport};
 use crate::versions::VersionCheckStatus;
 
 const MAX_CONFIRM_PREVIEW_ITEMS: usize = 8;
@@ -92,6 +93,16 @@ pub fn format_clean_confirm_notice(plan: &HarnessCleanPlan) -> String {
                 out.push_str(&format!("      Note: {note}\n"));
             }
         }
+
+        if let Some(ref skip) = scope.instructions_shared_skip {
+            out.push_str(&format!("    - Instructions: SKIPPED ({skip})\n"));
+        } else if let Some(ref file) = scope.instructions_file {
+            out.push_str(&format!(
+                "    - Instructions: {} ({})\n",
+                file.display(),
+                format_item_preview(&scope.instructions, "file")
+            ));
+        }
     }
 
     out.push_str(
@@ -103,6 +114,73 @@ pub fn format_clean_confirm_notice(plan: &HarnessCleanPlan) -> String {
         plan.harness.id()
     ));
     out
+}
+
+fn category_short_label(cat: Category) -> &'static str {
+    match cat {
+        Category::Skills => "skill",
+        Category::Agents => "agent",
+        Category::Mcp => "mcp",
+        Category::Plugins => "plugin",
+        Category::Instructions => "instructions",
+    }
+}
+
+/// Format the per-harness duplicate/conflict review table printed before prompting on CLI.
+pub fn format_duplicate_confirm_notice(plan: &HarnessDuplicatePlan) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n[REVIEW DUPLICATES] Found {} existing item(s) in {} ({}):\n",
+        plan.items.len(),
+        plan.harness.display_name(),
+        plan.harness.id()
+    ));
+    for (idx, item) in plan.items.iter().enumerate() {
+        let kind_label = match item.kind {
+            DuplicateKind::UnmanagedConflict => "conflict",
+            DuplicateKind::ManagedModified => "modified",
+            DuplicateKind::Identical => "exists",
+        };
+        out.push_str(&format!(
+            "  {}. [{}] [{}] {} ({}) -> {}\n",
+            idx + 1,
+            item.scope,
+            category_short_label(item.category),
+            item.display_name,
+            kind_label,
+            item.target_path.display()
+        ));
+        out.push_str(&format!("     Source  : {}\n", item.source_summary));
+        out.push_str(&format!("     Existing: {}\n", item.target_summary));
+    }
+    out.push_str(&format!(
+        "Overwrite existing item(s) in {} ({})? [y=all / n=skip all / i=inspect per-item] (default: n): ",
+        plan.harness.display_name(),
+        plan.harness.id()
+    ));
+    out
+}
+
+/// Format a single duplicate item prompt during CLI per-item inspection (`i`).
+pub fn format_duplicate_item_prompt(idx: usize, total: usize, item: &DuplicateItem) -> String {
+    let kind_label = match item.kind {
+        DuplicateKind::UnmanagedConflict => "unmanaged conflict",
+        DuplicateKind::ManagedModified => "managed modified",
+        DuplicateKind::Identical => "identical",
+    };
+    format!(
+        "  ({}/{}) [{} / {} / {}] {} ({})\n    Path    : {}\n    Source  : {}\n    Existing: {}\n    Overwrite? [y/N]: ",
+        idx + 1,
+        total,
+        item.target.id(),
+        item.scope,
+        category_short_label(item.category),
+        item.display_name,
+        kind_label,
+        item.target_path.display(),
+        item.source_summary,
+        item.target_summary
+    )
 }
 
 /// Format a `SyncReport` for terminal display or JSON.
@@ -157,6 +235,9 @@ pub fn format_sync_report(report: &SyncReport, json: bool, verbose: bool) -> Str
         if let Some(ref plugins) = scope.plugins {
             format_category_section(&mut out, "Plugins", plugins, verbose);
         }
+        if let Some(ref instructions) = scope.instructions {
+            format_category_section(&mut out, "Instructions", instructions, verbose);
+        }
 
         if !scope.warnings.is_empty() {
             out.push_str("  Notices:\n");
@@ -182,6 +263,12 @@ fn format_cleaned_section(out: &mut String, cleaned: &ScopeCleanReport, verbose:
         format!("-{} MCP servers", cleaned.removed_mcp_servers.len()),
         format!("-{} plugins", cleaned.removed_plugins.len()),
     ];
+    if !cleaned.removed_instructions.is_empty() {
+        parts.push(format!(
+            "-{} instructions",
+            cleaned.removed_instructions.len()
+        ));
+    }
     if !cleaned.removed_cli_skills.is_empty() {
         parts.push(format!("-{} CLI skills", cleaned.removed_cli_skills.len()));
     }
@@ -202,6 +289,9 @@ fn format_cleaned_section(out: &mut String, cleaned: &ScopeCleanReport, verbose:
         }
         for p in &cleaned.removed_plugins {
             out.push_str(&format!("    - [plugin] {p}\n"));
+        }
+        for i in &cleaned.removed_instructions {
+            out.push_str(&format!("    - [instructions] {i}\n"));
         }
     }
 }
@@ -271,6 +361,7 @@ pub fn format_status_report(report: &StatusReport, json: bool) -> String {
         format_status_list(&mut out, "Agents", &scope.agents);
         format_status_list(&mut out, "MCP Servers", &scope.mcp);
         format_status_list(&mut out, "Plugins", &scope.plugins);
+        format_status_list(&mut out, "Instructions", &scope.instructions);
 
         if !scope.shadowed_cli_skills.is_empty() {
             out.push_str(&format!(

@@ -7,8 +7,9 @@ use serde_yaml::Mapping;
 use walkdir::WalkDir;
 
 use crate::adapters::plugins::{
-    apply_dir_plugins_sync, extract_manifest_metadata, load_plugin_contents_from_dir,
-    stage_claude_plugin, ReadPluginsResult,
+    apply_dir_plugins_sync, extract_manifest_metadata, infer_is_lsp_plugin,
+    inspect_dir_plugin_target, load_plugin_contents_from_dir, stage_claude_plugin,
+    summarize_plugin_dir, ReadPluginsResult,
 };
 use crate::adapters::{
     apply_agent_files_sync, apply_json_mcp_map_merge, discover_legacy_commands_as_skills,
@@ -470,6 +471,27 @@ impl HarnessAdapter for ClaudeAdapter {
         paths: &HarnessPaths,
     ) -> Result<BTreeMap<String, String>, SyncError> {
         let mut out = BTreeMap::new();
+        if !paths.is_global && paths.scope_label == "local" {
+            let cj_path = paths.claude_json.as_deref().unwrap_or(&paths.mcp_file);
+            if !cj_path.is_file() {
+                return Ok(out);
+            }
+            let root = read_json_object_or_empty(cj_path)?;
+            if let (Some(projects), Some(ref local_key)) = (
+                root.get("projects").and_then(|v| v.as_object()),
+                &paths.local_project_key,
+            ) {
+                if let Some((_k, proj_val)) = find_project_entry(projects, local_key) {
+                    if let Some(servers) = proj_val.get("mcpServers").and_then(|v| v.as_object()) {
+                        for (k, v) in servers {
+                            out.insert(k.clone(), hash_bytes(&serde_json::to_vec(v)?));
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
         let target_path = if paths.is_global {
             paths.claude_json.as_deref().unwrap_or(&paths.mcp_file)
         } else {
@@ -852,17 +874,6 @@ impl HarnessAdapter for ClaudeAdapter {
         opts: &AdapterReadOptions,
     ) -> Result<ReadPluginsResult, SyncError> {
         let mut res = ReadPluginsResult::default();
-        let Some(ref reg_path) = paths.plugin_registry_file else {
-            return Ok(res);
-        };
-        if !reg_path.is_file() {
-            return Ok(res);
-        }
-
-        let reg = read_json_object_or_empty(reg_path)?;
-        let Some(plugins_map) = reg.get("plugins").and_then(|v| v.as_object()) else {
-            return Ok(res);
-        };
 
         // Load `enabledPlugins` from settings files (later files override earlier, e.g. settings.local.json)
         let mut enabled_map: BTreeMap<String, bool> = BTreeMap::new();
@@ -880,13 +891,27 @@ impl HarnessAdapter for ClaudeAdapter {
             }
         }
 
-        for (plugin_key, records_val) in plugins_map {
+        let plugins_map: Map<String, Value> = match paths.plugin_registry_file.as_deref() {
+            Some(reg_path) if reg_path.is_file() => read_json_object_or_empty(reg_path)?
+                .get("plugins")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default(),
+            _ => Map::new(),
+        };
+
+        let mut marketplace_cache: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut loaded_keys: BTreeSet<String> = BTreeSet::new();
+
+        // Pass 1: Plugins explicitly registered for this scope in `installed_plugins.json`
+        for (plugin_key, records_val) in &plugins_map {
             let Some(records) = records_val.as_array() else {
                 continue;
             };
             let Some(record) = select_claude_plugin_record_for_scope(records, paths) else {
                 continue;
             };
+            loaded_keys.insert(plugin_key.clone());
 
             let enabled = enabled_map.get(plugin_key).copied().unwrap_or(true);
             if !enabled && !opts.include_disabled_plugins {
@@ -908,58 +933,110 @@ impl HarnessAdapter for ClaudeAdapter {
                 continue;
             }
 
-            let (short_name, marketplace) = match plugin_key.split_once('@') {
-                Some((n, mp)) => (n.to_string(), Some(mp.to_string())),
-                None => (plugin_key.clone(), None),
-            };
+            let (short_name, marketplace) = split_plugin_key(plugin_key);
             let record_version = record
                 .get("version")
                 .and_then(|v| v.as_str())
                 .unwrap_or("1.0.0");
 
-            let manifest_path = [
-                install_path.join(".claude-plugin").join("plugin.json"),
-                install_path.join("plugin.json"),
-            ]
-            .into_iter()
-            .find(|p| p.is_file());
-            let manifest_obj = manifest_path
-                .as_deref()
-                .and_then(|p| read_json_object_or_empty(p).ok());
-
-            let (name, version, description, author, homepage, repository, license, keywords) =
-                extract_manifest_metadata(manifest_obj.as_ref(), &short_name, record_version);
-            let contents = load_plugin_contents_from_dir(
+            load_claude_plugin_from_dir(
+                &short_name,
+                marketplace,
+                record_version,
+                enabled,
                 &install_path,
-                manifest_obj.as_ref(),
-                opts.include_commands,
+                paths,
+                opts,
+                &mut marketplace_cache,
+                &mut res,
             )?;
-            res.warnings.extend(contents.warnings);
+        }
 
-            res.plugins.insert(
-                name.clone(),
-                CanonicalPlugin {
-                    name,
-                    marketplace,
-                    version,
-                    description,
-                    author,
-                    homepage,
-                    repository,
-                    license,
-                    keywords,
-                    enabled,
-                    source_dir: install_path,
-                    skills: contents.skills,
-                    agents: contents.agents,
-                    mcp_servers: contents.mcp_servers,
-                    hooks_file: contents.hooks_file,
-                    rules_files: contents.rules_files,
-                    opencode_plugin_files: contents.opencode_plugin_files,
-                    pi_extension_files: contents.pi_extension_files,
-                    source_warnings: Vec::new(),
-                },
-            );
+        // Pass 2 & 3 (non-global scopes): project plugins enabled via `.claude/settings(.local).json`
+        // (even without a projectPath record in installed_plugins.json) or unpacked in `.claude/plugins/`.
+        if !paths.is_global {
+            for (plugin_key, &enabled) in &enabled_map {
+                if loaded_keys.contains(plugin_key) {
+                    continue;
+                }
+                if !enabled && !opts.include_disabled_plugins {
+                    res.warnings.push(format!(
+                        "Skipped disabled Claude plugin '{plugin_key}' (pass --include-disabled-plugins to include)"
+                    ));
+                    continue;
+                }
+
+                let (short_name, marketplace) = split_plugin_key(plugin_key);
+                if let Some((install_path, resolved_version)) = resolve_claude_enabled_plugin_dir(
+                    plugin_key,
+                    &short_name,
+                    marketplace.as_deref(),
+                    paths,
+                    &plugins_map,
+                    &mut marketplace_cache,
+                ) {
+                    load_claude_plugin_from_dir(
+                        &short_name,
+                        marketplace,
+                        resolved_version.as_deref().unwrap_or("1.0.0"),
+                        enabled,
+                        &install_path,
+                        paths,
+                        opts,
+                        &mut marketplace_cache,
+                        &mut res,
+                    )?;
+                } else if enabled {
+                    res.warnings.push(format!(
+                        "Project-enabled Claude plugin '{plugin_key}' was not found in local workspace, marketplaces, or plugin cache"
+                    ));
+                }
+            }
+
+            if let Some(ref ws) = paths.workspace_root {
+                let local_plugins_dir = ws.join(".claude").join("plugins");
+                if local_plugins_dir.is_dir() {
+                    if let Ok(rd) = fs::read_dir(&local_plugins_dir) {
+                        let mut entries: Vec<PathBuf> =
+                            rd.filter_map(|e| e.ok().map(|de| de.path())).collect();
+                        entries.sort();
+                        for entry in entries {
+                            let Some(dir_name) = entry.file_name().and_then(|n| n.to_str()) else {
+                                continue;
+                            };
+                            if dir_name.starts_with('.')
+                                || matches!(dir_name, "cache" | "marketplaces")
+                                || !fs::metadata(&entry).is_ok_and(|m| m.is_dir())
+                            {
+                                continue;
+                            }
+                            let has_manifest = entry.join(".claude-plugin/plugin.json").is_file()
+                                || entry.join("plugin.json").is_file();
+                            if !has_manifest {
+                                continue;
+                            }
+                            let enabled = enabled_map.get(dir_name).copied().unwrap_or(true);
+                            if !enabled && !opts.include_disabled_plugins {
+                                res.warnings.push(format!(
+                                    "Skipped disabled Claude plugin '{dir_name}' (pass --include-disabled-plugins to include)"
+                                ));
+                                continue;
+                            }
+                            load_claude_plugin_from_dir(
+                                dir_name,
+                                None,
+                                "1.0.0",
+                                enabled,
+                                &entry,
+                                paths,
+                                opts,
+                                &mut marketplace_cache,
+                                &mut res,
+                            )?;
+                        }
+                    }
+                }
+            }
         }
 
         Ok(res)
@@ -976,6 +1053,7 @@ impl HarnessAdapter for ClaudeAdapter {
         if is_same_path(&src_paths.plugins_dir, &dst_paths.plugins_dir) {
             return Ok(CategoryReport::default());
         }
+        let existing_names = self.list_target_plugin_names(dst_paths);
         let cache_root = dst_paths.plugins_dir.clone();
         let reg_path = dst_paths.plugin_registry_file.clone();
         let settings_path = dst_paths.plugin_config_file.clone();
@@ -990,6 +1068,8 @@ impl HarnessAdapter for ClaudeAdapter {
 
         apply_dir_plugins_sync(
             plugins,
+            Harness::Claude,
+            &existing_names,
             manifest,
             opts,
             |plugin| {
@@ -1082,7 +1162,14 @@ impl HarnessAdapter for ClaudeAdapter {
                 if let Some(plugins_map) = reg.get("plugins").and_then(|v| v.as_object()) {
                     for (key, records_val) in plugins_map {
                         if let Some(records) = records_val.as_array() {
-                            if select_claude_plugin_record_for_scope(records, paths).is_some() {
+                            if records.iter().any(|r| {
+                                claude_record_matches_exact_scope(
+                                    r,
+                                    paths.is_global,
+                                    &paths.scope_label,
+                                    paths.workspace_root.as_deref(),
+                                )
+                            }) {
                                 names.push(key.clone());
                             }
                         }
@@ -1142,9 +1229,351 @@ impl HarnessAdapter for ClaudeAdapter {
         }
         Ok(listed)
     }
+
+    fn inspect_target_plugin(
+        &self,
+        plugin: &CanonicalPlugin,
+        dst_paths: &HarnessPaths,
+        opts: &AdapterWriteOptions,
+    ) -> Result<Option<(PathBuf, bool, String)>, SyncError> {
+        let primary_dir = dst_paths
+            .plugins_dir
+            .join("harness-sync")
+            .join(&plugin.name)
+            .join(&plugin.version);
+
+        let mut cross_source = None;
+        if let Some(ref reg_path) = dst_paths.plugin_registry_file {
+            if let Ok(reg) = read_json_object_or_empty(reg_path) {
+                if let Some(plugins_map) = reg.get("plugins").and_then(|v| v.as_object()) {
+                    for (key, records_val) in plugins_map {
+                        let short = key.split_once('@').map_or(key.as_str(), |(n, _)| n);
+                        if short != plugin.name {
+                            continue;
+                        }
+                        if let Some(records) = records_val.as_array() {
+                            if let Some(rec) =
+                                select_claude_plugin_record_for_scope(records, dst_paths)
+                            {
+                                let ver = rec
+                                    .get("version")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("1.0.0");
+                                let inst_path = rec
+                                    .get("installPath")
+                                    .and_then(|v| v.as_str())
+                                    .map(PathBuf::from);
+                                let sum = match inst_path.as_deref() {
+                                    Some(p) if p.is_dir() => {
+                                        format!("{key} ({})", summarize_plugin_dir(p))
+                                    }
+                                    _ => format!("registered as {key} (v{ver})"),
+                                };
+                                cross_source =
+                                    Some((inst_path.unwrap_or_else(|| reg_path.clone()), sum));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        inspect_dir_plugin_target(plugin, &primary_dir, cross_source, |p, stage| {
+            stage_claude_plugin(p, stage, opts)
+        })
+    }
 }
 
-fn claude_record_matches_scope(
+fn lookup_claude_marketplace_plugin(
+    marketplaces_dir: Option<&Path>,
+    marketplace: Option<&str>,
+    short_name: &str,
+    cache: &mut BTreeMap<String, Vec<Value>>,
+) -> (Option<String>, Vec<String>, bool) {
+    let (Some(mp_dir), Some(mp_name)) = (marketplaces_dir, marketplace) else {
+        return (None, Vec::new(), false);
+    };
+    if !cache.contains_key(mp_name) {
+        let mp_json = mp_dir
+            .join(mp_name)
+            .join(".claude-plugin")
+            .join("marketplace.json");
+        let list = read_json_object_or_empty(&mp_json)
+            .ok()
+            .and_then(|obj| obj.get("plugins").and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default();
+        cache.insert(mp_name.to_string(), list);
+    }
+    let Some(entries) = cache.get(mp_name) else {
+        return (None, Vec::new(), false);
+    };
+    let Some(entry) = entries
+        .iter()
+        .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(short_name))
+    else {
+        return (None, Vec::new(), false);
+    };
+
+    let desc = entry
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut lsp_servers = Vec::new();
+    let mut has_lsp = false;
+    match entry.get("lspServers") {
+        Some(Value::Object(m)) => {
+            has_lsp = true;
+            lsp_servers.extend(m.keys().cloned());
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            has_lsp = true;
+        }
+        _ => {}
+    }
+    (desc, lsp_servers, has_lsp)
+}
+
+fn split_plugin_key(plugin_key: &str) -> (String, Option<String>) {
+    match plugin_key.split_once('@') {
+        Some((n, mp)) => (n.to_string(), Some(mp.to_string())),
+        None => (plugin_key.to_string(), None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_claude_plugin_from_dir(
+    short_name: &str,
+    marketplace: Option<String>,
+    record_version: &str,
+    enabled: bool,
+    install_path: &Path,
+    paths: &HarnessPaths,
+    opts: &AdapterReadOptions,
+    marketplace_cache: &mut BTreeMap<String, Vec<Value>>,
+    res: &mut ReadPluginsResult,
+) -> Result<(), SyncError> {
+    let manifest_path = [
+        install_path.join(".claude-plugin").join("plugin.json"),
+        install_path.join("plugin.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    let manifest_obj = manifest_path
+        .as_deref()
+        .and_then(|p| read_json_object_or_empty(p).ok());
+
+    let (name, version, mut description, author, homepage, repository, license, keywords) =
+        extract_manifest_metadata(manifest_obj.as_ref(), short_name, record_version);
+    if res.plugins.contains_key(&name) {
+        return Ok(());
+    }
+
+    let mut contents =
+        load_plugin_contents_from_dir(install_path, manifest_obj.as_ref(), opts.include_commands)?;
+    res.warnings.extend(contents.warnings.clone());
+
+    // Enrich from local marketplace.json (handles `strict: false` plugins e.g. language server plugins)
+    let (mp_desc, mp_lsp_servers, mp_has_lsp) = lookup_claude_marketplace_plugin(
+        paths.plugin_marketplaces_dir.as_deref(),
+        marketplace.as_deref(),
+        short_name,
+        marketplace_cache,
+    );
+    if description.is_none() {
+        description = mp_desc;
+    }
+    if !mp_lsp_servers.is_empty() {
+        let mut merged: BTreeSet<String> = contents.lsp_servers.iter().cloned().collect();
+        merged.extend(mp_lsp_servers);
+        contents.lsp_servers = merged.into_iter().collect();
+    }
+    if mp_has_lsp {
+        contents.is_lsp_plugin = true;
+    }
+    let is_lsp_plugin = infer_is_lsp_plugin(&name, description.as_deref(), install_path, &contents);
+
+    res.plugins.insert(
+        name.clone(),
+        CanonicalPlugin {
+            name,
+            marketplace,
+            version,
+            description,
+            author,
+            homepage,
+            repository,
+            license,
+            keywords,
+            enabled,
+            source_dir: install_path.to_path_buf(),
+            skills: contents.skills,
+            agents: contents.agents,
+            mcp_servers: contents.mcp_servers,
+            hooks_file: contents.hooks_file,
+            rules_files: contents.rules_files,
+            opencode_plugin_files: contents.opencode_plugin_files,
+            pi_extension_files: contents.pi_extension_files,
+            lsp_servers: contents.lsp_servers,
+            is_lsp_plugin,
+            source_warnings: Vec::new(),
+        },
+    );
+    Ok(())
+}
+
+fn resolve_marketplace_relative_dir(base_dir: &Path, raw_source: &str) -> Option<PathBuf> {
+    let trimmed = raw_source.trim();
+    if trimmed.is_empty() || trimmed.contains("..") {
+        return None;
+    }
+    let candidate = if trimmed == "." || trimmed == "./" {
+        base_dir.to_path_buf()
+    } else {
+        base_dir.join(trimmed.trim_start_matches("./"))
+    };
+    candidate.is_dir().then_some(candidate)
+}
+
+fn find_plugin_dir_in_marketplace_manifest(
+    mp_root: &Path,
+    short_name: &str,
+) -> Option<(PathBuf, Option<String>)> {
+    let mp_json = mp_root.join(".claude-plugin").join("marketplace.json");
+    if !mp_json.is_file() {
+        return None;
+    }
+    let root = read_json_object_or_empty(&mp_json).ok()?;
+    let entries = root.get("plugins").and_then(|v| v.as_array())?;
+    for entry in entries {
+        if entry.get("name").and_then(|v| v.as_str()) != Some(short_name) {
+            continue;
+        }
+        let ver = entry
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if let Some(src_str) = entry.get("source").and_then(|v| v.as_str()) {
+            if let Some(dir) = resolve_marketplace_relative_dir(mp_root, src_str) {
+                return Some((dir, ver));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_claude_enabled_plugin_dir(
+    plugin_key: &str,
+    short_name: &str,
+    marketplace: Option<&str>,
+    paths: &HarnessPaths,
+    plugins_map: &Map<String, Value>,
+    _marketplace_cache: &mut BTreeMap<String, Vec<Value>>,
+) -> Option<(PathBuf, Option<String>)> {
+    // 1. Workspace `.claude-plugin/marketplace.json` or `.claude-plugin/plugin.json`
+    if let Some(ref ws) = paths.workspace_root {
+        if let Some(found) = find_plugin_dir_in_marketplace_manifest(ws, short_name) {
+            return Some(found);
+        }
+        let ws_manifest = ws.join(".claude-plugin").join("plugin.json");
+        if ws_manifest.is_file() {
+            if let Ok(obj) = read_json_object_or_empty(&ws_manifest) {
+                if obj.get("name").and_then(|v| v.as_str()) == Some(short_name) {
+                    let ver = obj
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    return Some((ws.clone(), ver));
+                }
+            }
+        }
+    }
+
+    // 2. Existing records for `plugin_key` in `installed_plugins.json` (across local/project/user)
+    if let Some(records) = plugins_map.get(plugin_key).and_then(|v| v.as_array()) {
+        let mut best: Option<(u8, PathBuf, Option<String>)> = None;
+        for rec in records {
+            let Some(ip_str) = rec.get("installPath").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let ip = PathBuf::from(ip_str);
+            if !ip.is_dir() {
+                continue;
+            }
+            let sc = rec.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            let matches_ws = paths
+                .workspace_root
+                .as_deref()
+                .zip(rec.get("projectPath").and_then(|v| v.as_str()))
+                .is_some_and(|(ws, pp)| is_same_path(Path::new(pp), ws));
+            let rank = match (matches_ws, sc) {
+                (true, "local") => 0,
+                (true, "project") => 1,
+                (false, "local") | (false, "project") => 2,
+                (_, "user") => 3,
+                _ => 4,
+            };
+            let ver = rec
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if best.as_ref().is_none_or(|(b_rank, _, _)| rank < *b_rank) {
+                best = Some((rank, ip, ver));
+            }
+        }
+        if let Some((_, ip, ver)) = best {
+            return Some((ip, ver));
+        }
+    }
+
+    // 3. Global marketplace checkout (`~/.claude/plugins/marketplaces/<mp>/`)
+    if let (Some(ref mp_dir), Some(mp_name)) = (&paths.plugin_marketplaces_dir, marketplace) {
+        let mp_root = mp_dir.join(mp_name);
+        if mp_root.is_dir() {
+            if let Some(found) = find_plugin_dir_in_marketplace_manifest(&mp_root, short_name) {
+                return Some(found);
+            }
+            for rel in [
+                mp_root.join("plugins").join(short_name),
+                mp_root.join(short_name),
+            ] {
+                if rel.is_dir() {
+                    return Some((rel, None));
+                }
+            }
+        }
+    }
+
+    // 4. Global plugin cache (`~/.claude/plugins/cache/<mp>/<short_name>/<latest_version>`)
+    if let Some(mp_name) = marketplace {
+        let pkg_cache_dir = paths.plugins_dir.join(mp_name).join(short_name);
+        if pkg_cache_dir.is_dir() {
+            if let Ok(rd) = fs::read_dir(&pkg_cache_dir) {
+                let mut versions: Vec<(String, PathBuf)> = rd
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let p = e.path();
+                        let name = p.file_name()?.to_str()?.to_string();
+                        if !name.starts_with('.') && p.is_dir() {
+                            Some((name, p))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                versions.sort_by(|a, b| b.0.cmp(&a.0));
+                if let Some((ver, p)) = versions.into_iter().next() {
+                    return Some((p, Some(ver)));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn claude_record_matches_exact_scope(
     record: &Value,
     is_global: bool,
     scope_label: &str,
@@ -1154,12 +1583,35 @@ fn claude_record_matches_scope(
     if is_global {
         return rec_scope == "user";
     }
-    let scope_ok = if scope_label == "local" {
-        rec_scope == "local" || rec_scope == "project"
+    let expected = if scope_label == "local" {
+        "local"
     } else {
-        rec_scope == "project"
+        "project"
     };
-    if !scope_ok {
+    if rec_scope != expected {
+        return false;
+    }
+    let Some(ws) = workspace_root else {
+        return false;
+    };
+    let Some(proj_str) = record.get("projectPath").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    is_same_path(Path::new(proj_str), ws)
+}
+
+fn claude_record_matches_scope(
+    record: &Value,
+    is_global: bool,
+    _scope_label: &str,
+    workspace_root: Option<&Path>,
+) -> bool {
+    let rec_scope = record.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+    if is_global {
+        return rec_scope == "user";
+    }
+    // Include both `project` and `local` Claude plugins whenever operating on that workspace
+    if !matches!(rec_scope, "project" | "local") {
         return false;
     }
     let Some(ws) = workspace_root else {
@@ -1180,13 +1632,21 @@ fn select_claude_plugin_record_for_scope<'a>(
             .iter()
             .find(|r| r.get("scope").and_then(|v| v.as_str()) == Some("user"));
     }
-    if paths.scope_label == "local" {
-        if let Some(local_rec) = records.iter().find(|r| {
-            r.get("scope").and_then(|v| v.as_str()) == Some("local")
-                && claude_record_matches_scope(r, false, "local", paths.workspace_root.as_deref())
-        }) {
-            return Some(local_rec);
-        }
+    let preferred_scope = if paths.scope_label == "local" {
+        "local"
+    } else {
+        "project"
+    };
+    if let Some(pref_rec) = records.iter().find(|r| {
+        r.get("scope").and_then(|v| v.as_str()) == Some(preferred_scope)
+            && claude_record_matches_scope(
+                r,
+                false,
+                &paths.scope_label,
+                paths.workspace_root.as_deref(),
+            )
+    }) {
+        return Some(pref_rec);
     }
     records.iter().find(|r| {
         claude_record_matches_scope(
@@ -2145,6 +2605,9 @@ mod tests {
             cli_skills_dir: None,
             shared_gemini_skills_dir: None,
             workspace_root: None,
+            instructions_file: tmp.path().join(".claude/CLAUDE.md"),
+            instructions_read_candidates: vec![tmp.path().join(".claude/CLAUDE.md")],
+            plugin_marketplaces_dir: None,
         };
         let removed_g = adapter.clear_all_mcp_servers(&global_paths, false).unwrap();
         assert_eq!(removed_g, vec!["global-srv"]);
@@ -2176,6 +2639,9 @@ mod tests {
             cli_skills_dir: None,
             shared_gemini_skills_dir: None,
             workspace_root: Some(proj_a.clone()),
+            instructions_file: proj_a.join("CLAUDE.md"),
+            instructions_read_candidates: vec![proj_a.join("CLAUDE.md")],
+            plugin_marketplaces_dir: None,
         };
         let (eff_file, listed_l, _) = adapter.list_cleanable_mcp_servers(&local_paths).unwrap();
         assert_eq!(eff_file, cj);
