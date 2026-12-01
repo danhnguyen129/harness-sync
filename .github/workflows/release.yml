@@ -1,0 +1,291 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump type (release = 1.x.0, hotfix = 1.x.y, major = X.0.0)'
+        required: true
+        type: choice
+        default: release
+        options:
+          - release
+          - hotfix
+          - major
+      version:
+        description: 'Optional explicit X.Y.Z version override'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Run checks and preview version without tagging or publishing'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  detect:
+    name: Detect Release / Hotfix Bump
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.calc.outputs.should_release }}
+      bump_type: ${{ steps.calc.outputs.bump_type }}
+      current_version: ${{ steps.calc.outputs.current_version }}
+      next_version: ${{ steps.calc.outputs.next_version }}
+      tag: ${{ steps.calc.outputs.tag }}
+      dry_run: ${{ steps.calc.outputs.dry_run }}
+      source_branch: ${{ steps.calc.outputs.source_branch }}
+      reason: ${{ steps.calc.outputs.reason }}
+    steps:
+      - name: Checkout full history & tags
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Resolve bump target and next version
+        id: calc
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          DISPATCH_BUMP: ${{ inputs.bump }}
+          DISPATCH_VERSION: ${{ inputs.version }}
+          DISPATCH_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          DRY_RUN="false"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            DRY_RUN="${DISPATCH_DRY_RUN:-false}"
+            python3 scripts/version_bump.py detect \
+              --cargo-toml Cargo.toml \
+              --bump "$DISPATCH_BUMP" \
+              --explicit-version "$DISPATCH_VERSION" \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            PULLS_JSON="[]"
+            for attempt in 1 2 3; do
+              PULLS_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" 2>/dev/null || echo "[]")
+              COUNT=$(PULLS_JSON="$PULLS_JSON" python3 -c 'import json,os; print(len(json.loads(os.environ.get("PULLS_JSON") or "[]")))')
+              if [ "$COUNT" -gt 0 ]; then
+                break
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                sleep 2
+              fi
+            done
+
+            PULLS_JSON="$PULLS_JSON" python3 scripts/version_bump.py detect \
+              --cargo-toml Cargo.toml \
+              --pulls-json-env PULLS_JSON \
+              --commit-message "$COMMIT_MSG" \
+              --github-output "$GITHUB_OUTPUT"
+          fi
+
+          echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+
+      - name: Write job summary
+        run: |
+          {
+            echo "### Release Detection Summary"
+            echo ""
+            echo "- **Should release**: \`${{ steps.calc.outputs.should_release }}\`"
+            echo "- **Source**: \`${{ steps.calc.outputs.source_branch }}\`"
+            echo "- **Bump type**: \`${{ steps.calc.outputs.bump_type }}\`"
+            echo "- **Current version**: \`${{ steps.calc.outputs.current_version }}\`"
+            echo "- **Next version**: \`${{ steps.calc.outputs.next_version }}\`"
+            echo "- **Tag**: \`${{ steps.calc.outputs.tag }}\`"
+            echo "- **Dry run**: \`${{ steps.calc.outputs.dry_run }}\`"
+            echo "- **Reason**: ${{ steps.calc.outputs.reason }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: Verify Release (${{ matrix.os }})
+    needs: detect
+    if: needs.detect.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting & Clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Verify version bump script
+        run: python3 scripts/version_bump.py --self-test
+
+      - name: Run full unit & E2E tests
+        run: cargo test --locked --all-targets
+
+  bump-and-tag:
+    name: Bump Version & Push Tag
+    needs:
+      - detect
+      - verify
+    if: needs.detect.outputs.should_release == 'true' && needs.detect.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Apply version bump and verify lockfile
+        env:
+          NEXT_VERSION: ${{ needs.detect.outputs.next_version }}
+        run: |
+          python3 scripts/version_bump.py apply --version "$NEXT_VERSION"
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo test --locked --lib
+
+      - name: Commit version bump, tag release, and push
+        env:
+          TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(release): ${TAG}"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin HEAD:main
+          git push origin "refs/tags/${TAG}"
+
+  build-artifacts:
+    name: Build Release Binary (${{ matrix.target }})
+    needs:
+      - detect
+      - bump-and-tag
+    if: needs.detect.outputs.should_release == 'true' && needs.detect.outputs.dry_run != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            native_test: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            native_test: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            native_test: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.tag }}
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin harness-sync
+
+      - name: Verify built binary & package archive
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.detect.outputs.tag }}
+          NEXT_VERSION: ${{ needs.detect.outputs.next_version }}
+          NATIVE_TEST: ${{ matrix.native_test }}
+        run: |
+          set -euo pipefail
+          BIN_PATH="target/${TARGET}/release/harness-sync"
+          test -f "$BIN_PATH"
+          if [ "$NATIVE_TEST" = "true" ]; then
+            VER_OUT="$("$BIN_PATH" --version)"
+            echo "Verified version: $VER_OUT"
+            grep -F "$NEXT_VERSION" <<< "$VER_OUT"
+          else
+            file "$BIN_PATH"
+          fi
+          STAGE_DIR="dist/stage"
+          ARCHIVE_NAME="harness-sync-${TAG}-${TARGET}.tar.gz"
+          mkdir -p "$STAGE_DIR"
+          cp "$BIN_PATH" "$STAGE_DIR/harness-sync"
+          cp README.md LICENSE "$STAGE_DIR/"
+          tar -C "$STAGE_DIR" -czf "dist/${ARCHIVE_NAME}" harness-sync README.md LICENSE
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/harness-sync-${{ needs.detect.outputs.tag }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - detect
+      - bump-and-tag
+      - build-artifacts
+    if: needs.detect.outputs.should_release == 'true' && needs.detect.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt \
+            --title "$TAG" \
+            --generate-notes \
+            --verify-tag
