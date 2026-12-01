@@ -5,6 +5,7 @@ use crate::status::{
     DiagnosticSeverity, DoctorReport, StatusEntry, StatusReport, SyncState, VersionsReport,
 };
 use crate::sync::{DuplicateItem, DuplicateKind, HarnessDuplicatePlan, SyncReport};
+use crate::update::{UpdateReport, UpdateStatus};
 use crate::versions::VersionCheckStatus;
 
 const MAX_CONFIRM_PREVIEW_ITEMS: usize = 8;
@@ -493,5 +494,70 @@ pub fn format_versions_report(report: &VersionsReport, json: bool) -> String {
             h.docs_url
         ));
     }
+    out.trim_end().to_string()
+}
+
+/// Format an `UpdateReport` for terminal display or JSON.
+pub fn format_update_report(report: &UpdateReport, json: bool) -> String {
+    if json {
+        return serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string());
+    }
+
+    let mut out = String::new();
+    out.push_str("=== harness-sync Update ===\n");
+    out.push_str(&format!("  Repository : {}\n", report.repo_url));
+    let tag_suffix = report
+        .target_tag
+        .as_deref()
+        .filter(|t| *t != report.target_ref)
+        .map(|t| format!(" ({t})"))
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "  Target     : {} @ {}{tag_suffix}\n",
+        report.target_ref, report.target_short_sha
+    ));
+    if let Some(ref latest) = report.latest_tag {
+        if report.target_tag.as_deref() != Some(latest.as_str()) {
+            out.push_str(&format!("  Latest tag : {latest}\n"));
+        }
+    }
+    out.push_str(&format!(
+        "  Install to : {}\n",
+        report.install_path.display()
+    ));
+
+    let current_desc = match (&report.previous_version, &report.previous_sha) {
+        (Some(ver), Some(sha)) => format!("{ver} ({})", &sha[..sha.len().min(7)]),
+        (Some(ver), None) => ver.clone(),
+        (None, Some(sha)) => format!("unknown ({})", &sha[..sha.len().min(7)]),
+        (None, None) => "not installed".to_string(),
+    };
+    out.push_str(&format!("  Current    : {current_desc}\n"));
+
+    let status_desc = match report.status {
+        UpdateStatus::AlreadyUpToDate => "already up to date".to_string(),
+        UpdateStatus::UpdateAvailable => {
+            "update available (run `harness-sync update` to install)".to_string()
+        }
+        UpdateStatus::Updated => match (&report.new_version, report.forced) {
+            (Some(v), true) => format!("updated to {v} (forced)"),
+            (Some(v), false) => format!("updated to {v}"),
+            (None, true) => "updated (forced)".to_string(),
+            (None, false) => "updated".to_string(),
+        },
+    };
+    out.push_str(&format!("  Status     : {status_desc}\n"));
+
+    if let Some(ref verified) = report.installed_version_output {
+        out.push_str(&format!("  Verified   : {verified}\n"));
+    }
+
+    if !report.notes.is_empty() {
+        out.push_str("  Notes:\n");
+        for note in &report.notes {
+            out.push_str(&format!("    * {note}\n"));
+        }
+    }
+
     out.trim_end().to_string()
 }

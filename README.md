@@ -18,7 +18,7 @@
 - **Pi Coding Agent** (`pi` — `@earendil-works/pi-coding-agent`)
 - **OpenCode** (`opencode` — V2 native schema default, V1 compatibility mode supported)
 
-Running `harness-sync` with no arguments in an interactive terminal launches the **Interactive TUI** (or run `harness-sync tui`), letting you choose source/target harnesses, scope, options, and tick individual skills, agents, MCP servers, plugins, and instructions. Passing CLI flags or subcommands (`sync`, `--from`, `--to`, `status`, `doctor`, `versions`) runs automation-safe syncs and diagnostics. Whenever duplicates/conflicts exist on targets across any category, `harness-sync` requires explicit user review and confirmation before overwriting unless `--force` is passed. Every harness enforces **minimum version requirements from the official documentation**, protecting you from silently writing incompatible configs (e.g., OpenCode V2 schema onto OpenCode 1.x).
+Running `harness-sync` with no arguments in an interactive terminal launches the **Interactive TUI** (or run `harness-sync tui`), letting you choose source/target harnesses, scope, options, and tick individual skills, agents, MCP servers, plugins, and instructions. Passing CLI flags or subcommands (`sync`, `--from`, `--to`, `status`, `doctor`, `versions`, `update`) runs automation-safe syncs, diagnostics, and self-updates. Whenever duplicates/conflicts exist on targets across any category, `harness-sync` requires explicit user review and confirmation before overwriting unless `--force` is passed. Every harness enforces **minimum version requirements from the official documentation**, protecting you from silently writing incompatible configs (e.g., OpenCode V2 schema onto OpenCode 1.x).
 
 ---
 
@@ -80,6 +80,9 @@ The TUI walks through 4 steps (`1`–`4` to jump directly):
 #### 11. Per-Harness `[y/N]` Force-Clean Confirmation Modal
 ![Per-Harness Force-Clean Confirmation](assets/screenshots/tui-clean-confirm.png)
 
+#### 12. Self-Update from Git (`harness-sync update`)
+![Self-Update from Git](assets/screenshots/cli-update.png)
+
 ---
 
 ## Single-Command Install
@@ -99,6 +102,21 @@ cargo install --git https://github.com/danhnguyen129/harness-sync.git --locked
 ```bash
 git clone https://github.com/danhnguyen129/harness-sync.git /tmp/harness-sync && /tmp/harness-sync/install.sh --from-local /tmp/harness-sync && rm -rf /tmp/harness-sync
 ```
+
+### Self-Update (`harness-sync update`)
+Once installed, fetch and atomically replace `harness-sync` with the latest commit (or tagged release) directly from Git:
+```bash
+# Check whether a newer commit or release tag is available (read-only)
+harness-sync update --check
+
+# Update in-place from the repository default branch
+harness-sync update
+
+# Install the highest stable semver tag (e.g. vX.Y.Z) or a specific branch/tag
+harness-sync update --latest-tag
+harness-sync update --ref main --force
+```
+`harness-sync update` embeds the compiled Git commit SHA into `--version` (`harness-sync <version> (<sha>)`), queries `git ls-remote --symref`, skips rebuilding when the installed commit matches `--force`-free, clones shallowly into a temporary directory, compiles with `cargo build --release`, and atomically swaps the installed binary after running `--version` verification.
 
 ---
 
@@ -195,6 +213,11 @@ harness-sync --from claude --to agy --clean -y                # auto-confirm for
 # Read-only status & doctor diagnostics
 harness-sync status --from claude --to codex
 harness-sync doctor --from claude --to opencode
+
+# Self-update harness-sync from Git
+harness-sync update --check
+harness-sync update
+harness-sync update --latest-tag
 ```
 
 ---

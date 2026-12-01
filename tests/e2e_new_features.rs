@@ -550,7 +550,17 @@ fn cli_lines_to_terminal_html(lines: &[String], home_prefix: &Path) -> String {
         let cleaned = raw.replace(&canon_home, "~").replace(&raw_home, "~");
         let (color, bold) = if cleaned.starts_with("$ ") {
             ("#f0f6fc", true)
-        } else if cleaned.contains("[REVIEW DUPLICATES]") {
+        } else if cleaned.starts_with("=== harness-sync Update ===") {
+            ("#79c0ff", true)
+        } else if cleaned.starts_with("==> ") || cleaned.contains("Status     : already up to date")
+        {
+            ("#39c5cf", true)
+        } else if cleaned.contains("Status     : updated") || cleaned.starts_with("  Verified   :")
+        {
+            ("#3fb950", true)
+        } else if cleaned.contains("Status     : update available")
+            || cleaned.contains("[REVIEW DUPLICATES]")
+        {
             ("#e3b341", true)
         } else if cleaned.contains("(conflict)") || cleaned.contains("(unmanaged conflict)") {
             ("#ff7b72", true)
@@ -1951,4 +1961,256 @@ fn e2e_project_plugins_local_scope_settings_enabled_and_in_repo_sync_to_agy() {
     assert!(text.contains("marketplace-kit"), "{text}");
     assert!(text.contains("repo-local-kit"), "{text}");
     capture_ratatui_png("tui-project-plugins.png", &buf, env.root());
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = StdCommand::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git should run cleanly");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn write_minimal_update_crate(work_dir: &Path, version: &str) {
+    fs::create_dir_all(work_dir.join("src")).unwrap();
+    fs::write(
+        work_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"harness-sync\"\nversion = \"{version}\"\nedition = \"2021\"\n\n[[bin]]\nname = \"harness-sync\"\npath = \"src/main.rs\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        work_dir.join("build.rs"),
+        r#"use std::env;
+use std::process::Command;
+
+fn main() {
+    let ver = env::var("CARGO_PKG_VERSION").unwrap();
+    let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let short = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().chars().take(7).collect::<String>())
+        .unwrap_or_default();
+    if short.is_empty() {
+        println!("cargo:rustc-env=MOCK_VERSION={ver}");
+    } else {
+        println!("cargo:rustc-env=MOCK_VERSION={ver} ({short})");
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        work_dir.join("src/main.rs"),
+        r#"fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("harness-sync {}", env!("MOCK_VERSION"));
+    }
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn e2e_update_command_check_install_up_to_date_force_and_tags() {
+    let tmp = TempDir::new().unwrap();
+    let bare_repo = tmp.path().join("repos/harness-sync.git");
+    let work_dir = tmp.path().join("work");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bare_repo).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    run_git(&bare_repo, &["init", "--bare", "-b", "main"]);
+    run_git(&work_dir, &["init", "-b", "main"]);
+    run_git(&work_dir, &["config", "user.name", "Dev Tester"]);
+    run_git(&work_dir, &["config", "user.email", "dev@example.com"]);
+    run_git(
+        &work_dir,
+        &["remote", "add", "origin", bare_repo.to_str().unwrap()],
+    );
+
+    // Commit 1: v0.2.0 on main
+    write_minimal_update_crate(&work_dir, "0.2.0");
+    run_git(&work_dir, &["add", "."]);
+    run_git(&work_dir, &["commit", "-m", "release 0.2.0"]);
+    run_git(&work_dir, &["push", "-u", "origin", "main"]);
+    let sha1 = run_git(&work_dir, &["rev-parse", "HEAD"]);
+    let sha1_short = &sha1[..7];
+
+    let installed_bin = bin_dir.join(harness_sync::update::BINARY_FILE_NAME);
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_dirs: Vec<PathBuf> = vec![bin_dir.clone()];
+    path_dirs.extend(std::env::split_paths(&current_path));
+    let test_path = std::env::join_paths(path_dirs).unwrap();
+
+    let update_cmd = |extra: &[&str]| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("harness-sync");
+        cmd.arg("update")
+            .arg("--repo")
+            .arg(&bare_repo)
+            .arg("--install-dir")
+            .arg(&bin_dir)
+            .env("HOME", tmp.path())
+            .env("PATH", &test_path)
+            .args(extra);
+        cmd
+    };
+
+    // 1. `--check --json` reports `update_available` without installing the binary
+    let check1 = update_cmd(&["--check", "--json"]).assert().success();
+    let check1_json: Value = serde_json::from_slice(&check1.get_output().stdout).unwrap();
+    assert_eq!(check1_json["status"], json!("update_available"));
+    assert_eq!(check1_json["target_ref"], json!("main"));
+    assert_eq!(check1_json["target_sha"], json!(sha1));
+    assert!(!installed_bin.exists());
+
+    // 2. First `update` clones, builds, installs atomically, and verifies `--version`
+    let install1 = update_cmd(&[]).assert().success();
+    let install1_stdout = String::from_utf8_lossy(&install1.get_output().stdout);
+    assert!(
+        install1_stdout.contains("Status     : updated to 0.2.0"),
+        "{install1_stdout}"
+    );
+    let ver1 = StdCommand::new(&installed_bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(ver1.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver1.stdout).trim(),
+        format!("harness-sync 0.2.0 ({sha1_short})")
+    );
+
+    // 3. Re-running `update --json` detects matching commit SHA -> `already_up_to_date`
+    let up_to_date = update_cmd(&["--json"]).assert().success();
+    let up_to_date_json: Value = serde_json::from_slice(&up_to_date.get_output().stdout).unwrap();
+    assert_eq!(up_to_date_json["status"], json!("already_up_to_date"));
+
+    // 4. `--force --json` rebuilds even when commit SHA matches
+    let forced = update_cmd(&["--force", "--json"]).assert().success();
+    let forced_json: Value = serde_json::from_slice(&forced.get_output().stdout).unwrap();
+    assert_eq!(forced_json["status"], json!("updated"));
+    assert_eq!(forced_json["forced"], json!(true));
+
+    // Commit 2: v0.3.0 with annotated tag `v0.3.0`, then Commit 3: 0.4.0 untagged on main
+    write_minimal_update_crate(&work_dir, "0.3.0");
+    run_git(&work_dir, &["add", "."]);
+    run_git(&work_dir, &["commit", "-m", "release 0.3.0"]);
+    run_git(&work_dir, &["tag", "-a", "v0.3.0", "-m", "v0.3.0"]);
+    let sha2 = run_git(&work_dir, &["rev-parse", "HEAD"]);
+    let sha2_short = &sha2[..7];
+
+    write_minimal_update_crate(&work_dir, "0.4.0");
+    run_git(&work_dir, &["add", "."]);
+    run_git(&work_dir, &["commit", "-m", "dev 0.4.0"]);
+    run_git(&work_dir, &["push", "origin", "main", "--tags"]);
+    let sha3 = run_git(&work_dir, &["rev-parse", "HEAD"]);
+    let sha3_short = &sha3[..7];
+
+    // 5. `--check` sees newer commit `sha3` on `main` (and latest tag `v0.3.0`)
+    let check_next = update_cmd(&["--check"]).assert().success();
+    let check_next_out = String::from_utf8_lossy(&check_next.get_output().stdout).to_string();
+    assert!(
+        check_next_out.contains(&format!("main @ {sha3_short}"))
+            && check_next_out.contains("Latest tag : v0.3.0")
+            && check_next_out.contains("Status     : update available"),
+        "{check_next_out}"
+    );
+
+    // 6. `--latest-tag` installs tagged `v0.3.0` instead of untagged `main`
+    let tag_out = update_cmd(&["--latest-tag"]).assert().success();
+    let tag_stdout = String::from_utf8_lossy(&tag_out.get_output().stdout).to_string();
+    assert!(
+        tag_stdout.contains(&format!("Target     : v0.3.0 @ {sha2_short}"))
+            && tag_stdout.contains("Status     : updated to 0.3.0"),
+        "{tag_stdout}"
+    );
+    let ver2 = StdCommand::new(&installed_bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver2.stdout).trim(),
+        format!("harness-sync 0.3.0 ({sha2_short})")
+    );
+
+    // 7. Re-running `update --check` then `update` moves from `0.3.0` (`sha2`) to `main` (`0.4.0` @ `sha3`)
+    let check_to_main = update_cmd(&["--check"]).assert().success();
+    let check_to_main_stdout =
+        String::from_utf8_lossy(&check_to_main.get_output().stdout).to_string();
+    assert!(
+        check_to_main_stdout.contains(&format!("0.3.0 ({sha2_short})")),
+        "{check_to_main_stdout}"
+    );
+
+    let main_out = update_cmd(&[]).assert().success();
+    let main_stderr = String::from_utf8_lossy(&main_out.get_output().stderr).to_string();
+    let main_stdout = String::from_utf8_lossy(&main_out.get_output().stdout).to_string();
+    assert!(
+        main_stdout.contains(&format!("Target     : main @ {sha3_short}"))
+            && main_stdout.contains("Status     : updated to 0.4.0"),
+        "{main_stdout}"
+    );
+    let ver3 = StdCommand::new(&installed_bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver3.stdout).trim(),
+        format!("harness-sync 0.4.0 ({sha3_short})")
+    );
+
+    // Run one final `update` right after to capture the up-to-date message
+    let final_check = update_cmd(&[]).assert().success();
+    let final_stderr = String::from_utf8_lossy(&final_check.get_output().stderr).to_string();
+    let final_stdout = String::from_utf8_lossy(&final_check.get_output().stdout).to_string();
+    assert!(
+        final_stdout.contains("Status     : already up to date"),
+        "{final_stdout}"
+    );
+
+    // Capture sanitized CLI terminal screenshot (`assets/screenshots/cli-update.png`)
+    let mut lines = Vec::new();
+    lines.push("$ harness-sync update --check".to_string());
+    for l in check_to_main_stdout.lines() {
+        lines.push(l.to_string());
+    }
+    lines.push("$ harness-sync update".to_string());
+    for l in main_stderr.lines().filter(|l| !l.trim().is_empty()) {
+        lines.push(l.to_string());
+    }
+    for l in main_stdout.lines() {
+        lines.push(l.to_string());
+    }
+    lines.push("$ harness-sync update".to_string());
+    for l in final_stderr.lines().filter(|l| !l.trim().is_empty()) {
+        lines.push(l.to_string());
+    }
+    for l in final_stdout.lines() {
+        lines.push(l.to_string());
+    }
+    capture_cli_png("cli-update.png", &lines, tmp.path());
+
+    // 8. Unknown `--ref` fails cleanly and lists available refs
+    let bad_ref = update_cmd(&["--ref", "does-not-exist"]).assert().failure();
+    let bad_err = String::from_utf8_lossy(&bad_ref.get_output().stderr).to_string();
+    assert!(
+        bad_err.contains("not found") && bad_err.contains("main") && bad_err.contains("v0.3.0"),
+        "{bad_err}"
+    );
 }

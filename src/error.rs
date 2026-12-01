@@ -42,6 +42,9 @@ pub enum SyncError {
 
     #[error("{0}")]
     VersionMismatch(String),
+
+    #[error("update failed: {0}")]
+    UpdateFailed(String),
 }
 
 impl SyncError {
