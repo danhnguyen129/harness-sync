@@ -13,12 +13,13 @@ use crate::model::{Harness, OpenCodeSchema};
 #[derive(Debug, Parser)]
 #[command(
     name = "harness-sync",
-    version,
+    version = crate::update::CLI_VERSION,
     about = "Sync skills, agents, MCP configs, installed plugins, and instruction files across Claude Code, Antigravity, Codex, Pi, and OpenCode",
     long_about = "harness-sync syncs skills, custom subagents, MCP server configurations, \
                   installed plugins, and instruction files (CLAUDE.md / AGENTS.md) between coding-agent \
                   harnesses (claude, agy, codex, pi, opencode) across Global, Project (Workspace), and \
                   Local scopes, verifying official-docs minimum harness versions.\n\n\
+                  Subcommands include tui, sync, status, doctor, versions, and update (self-update from Git).\n\
                   Default behavior (no subcommand): syncs --from claude --to agy in Global scope."
 )]
 pub struct Cli {
@@ -65,6 +66,36 @@ pub enum Command {
     Versions {
         #[command(flatten)]
         common: CommonArgs,
+    },
+    /// Fetch and install the latest version of harness-sync from Git.
+    Update {
+        /// Check for updates without cloning, building, or replacing the binary.
+        #[arg(long, visible_alias = "dry-run")]
+        check: bool,
+        /// Rebuild and reinstall even if the target commit appears up to date.
+        #[arg(long)]
+        force: bool,
+        /// Git repository URL to fetch updates from.
+        #[arg(long, env = "HARNESS_SYNC_REPO_URL", default_value = crate::update::DEFAULT_REPO_URL, value_name = "URL")]
+        repo: String,
+        /// Specific branch or tag to install (defaults to remote default branch / main).
+        #[arg(long = "ref", env = "HARNESS_SYNC_REPO_REF", value_name = "BRANCH|TAG")]
+        git_ref: Option<String>,
+        /// Install the highest semantic version tag (e.g. vX.Y.Z) instead of the default branch.
+        #[arg(long, conflicts_with = "git_ref")]
+        latest_tag: bool,
+        /// Override destination directory for the updated harness-sync binary.
+        #[arg(long, env = "HARNESS_SYNC_INSTALL_DIR", value_name = "DIR")]
+        install_dir: Option<PathBuf>,
+        /// Output machine-readable JSON instead of human-formatted text.
+        #[arg(long)]
+        json: bool,
+        /// Increase output detail.
+        #[arg(short = 'v', long)]
+        verbose: bool,
+        /// Suppress non-error output.
+        #[arg(short = 'q', long)]
+        quiet: bool,
     },
 }
 
@@ -615,5 +646,67 @@ mod tests {
             }
             _ => panic!("expected Tui subcommand"),
         }
+    }
+
+    #[test]
+    fn parses_update_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "harness-sync",
+            "update",
+            "--check",
+            "--force",
+            "--repo",
+            "https://example.com/custom/harness-sync.git",
+            "--ref",
+            "v0.2.0",
+            "--install-dir",
+            "/tmp/bin",
+            "--json",
+            "-v",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Update {
+                check,
+                force,
+                repo,
+                git_ref,
+                latest_tag,
+                install_dir,
+                json,
+                verbose,
+                quiet,
+            }) => {
+                assert!(check);
+                assert!(force);
+                assert_eq!(repo, "https://example.com/custom/harness-sync.git");
+                assert_eq!(git_ref.as_deref(), Some("v0.2.0"));
+                assert!(!latest_tag);
+                assert_eq!(install_dir, Some(PathBuf::from("/tmp/bin")));
+                assert!(json);
+                assert!(verbose);
+                assert!(!quiet);
+            }
+            _ => panic!("expected Update subcommand"),
+        }
+
+        let cli_latest = Cli::try_parse_from(["harness-sync", "update", "--latest-tag"]).unwrap();
+        match cli_latest.command {
+            Some(Command::Update {
+                latest_tag,
+                repo,
+                git_ref,
+                ..
+            }) => {
+                assert!(latest_tag);
+                assert!(git_ref.is_none());
+                assert_eq!(repo, crate::update::DEFAULT_REPO_URL);
+            }
+            _ => panic!("expected Update subcommand"),
+        }
+
+        let conflict =
+            Cli::try_parse_from(["harness-sync", "update", "--latest-tag", "--ref", "main"]);
+        assert!(conflict.is_err());
     }
 }

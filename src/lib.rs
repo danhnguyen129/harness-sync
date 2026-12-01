@@ -11,4 +11,5 @@ pub mod state;
 pub mod status;
 pub mod sync;
 pub mod tui;
+pub mod update;
 pub mod versions;
