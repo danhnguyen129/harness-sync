@@ -26,11 +26,11 @@ use crate::fs_utils::{
     is_same_path,
 };
 use crate::model::{
-    CanonicalAgent, CanonicalMcpServer, CanonicalPlugin, CanonicalSkill, CategoryReport, Harness,
-    ItemAction, ItemOutcome, OpenCodeSchema,
+    CanonicalAgent, CanonicalInstruction, CanonicalMcpServer, CanonicalPlugin, CanonicalSkill,
+    CategoryReport, Harness, ItemAction, ItemOutcome, OpenCodeSchema,
 };
 use crate::paths::HarnessPaths;
-use crate::state::{ManagedAgent, ManagedMcp, ManagedSkill, SyncManifest};
+use crate::state::{ManagedAgent, ManagedInstruction, ManagedMcp, ManagedSkill, SyncManifest};
 use crate::status::DiagnosticIssue;
 
 /// Options passed when reading from a source harness.
@@ -41,6 +41,16 @@ pub struct AdapterReadOptions {
     pub include_synced_skills: bool,
     pub include_disabled_plugins: bool,
     pub include_builtin_plugins: bool,
+}
+
+/// Per-category item names explicitly confirmed by the user to overwrite existing target items.
+#[derive(Debug, Clone, Default)]
+pub struct ConfirmedOverwrites {
+    pub skills: BTreeSet<String>,
+    pub agents: BTreeSet<String>,
+    pub mcp: BTreeSet<String>,
+    pub plugins: BTreeSet<String>,
+    pub instructions: BTreeSet<String>,
 }
 
 /// Options passed when writing to a target harness.
@@ -59,6 +69,11 @@ pub struct AdapterWriteOptions {
     /// When `true` (used during `--clean --dry-run` preview), treat target configs as empty
     /// because `--clean` would wipe them before syncing.
     pub assume_empty_target: bool,
+    /// Specific colliding item names the user reviewed and confirmed to overwrite.
+    pub confirmed_overwrites: ConfirmedOverwrites,
+    /// When `true` (used by the interactive TUI), even previously managed modified target items
+    /// require explicit confirmation in `confirmed_overwrites` (or `--force`) before overwriting.
+    pub require_explicit_overwrite_confirm: bool,
 }
 
 impl Default for AdapterWriteOptions {
@@ -75,7 +90,16 @@ impl Default for AdapterWriteOptions {
             raw_skills: false,
             opencode_schema: OpenCodeSchema::V2,
             assume_empty_target: false,
+            confirmed_overwrites: ConfirmedOverwrites::default(),
+            require_explicit_overwrite_confirm: false,
         }
+    }
+}
+
+impl AdapterWriteOptions {
+    /// Determine whether an existing differing target item may be overwritten.
+    pub fn can_overwrite(&self, is_managed: bool, confirmed: bool) -> bool {
+        self.force || confirmed || (is_managed && !self.require_explicit_overwrite_confirm)
     }
 }
 
@@ -96,6 +120,12 @@ pub struct ReadMcpResult {
     pub servers: BTreeMap<String, CanonicalMcpServer>,
     pub used_local_scope: bool,
     pub home_local_count: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReadInstructionsResult {
+    pub instructions: BTreeMap<String, CanonicalInstruction>,
     pub warnings: Vec<String>,
 }
 
@@ -223,6 +253,32 @@ pub trait HarnessAdapter {
         include_builtin: bool,
         dry_run: bool,
     ) -> Result<Vec<String>, SyncError>;
+
+    /// Inspect whether `plugin` already exists at `dst_paths` and whether its contents match.
+    /// Returns `Some((target_path, matches_desired, target_summary))` when present.
+    fn inspect_target_plugin(
+        &self,
+        plugin: &CanonicalPlugin,
+        dst_paths: &HarnessPaths,
+        opts: &AdapterWriteOptions,
+    ) -> Result<Option<(PathBuf, bool, String)>, SyncError>;
+
+    /// Read harness instruction / rules files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`).
+    fn read_instructions(&self, paths: &HarnessPaths) -> Result<ReadInstructionsResult, SyncError> {
+        read_instructions_from_candidates(paths)
+    }
+
+    /// Write harness instruction / rules files into `dst_paths.instructions_file`.
+    fn write_instructions(
+        &self,
+        instructions: &BTreeMap<String, CanonicalInstruction>,
+        src_paths: &HarnessPaths,
+        dst_paths: &HarnessPaths,
+        manifest: &mut SyncManifest,
+        opts: &AdapterWriteOptions,
+    ) -> Result<CategoryReport, SyncError> {
+        apply_instructions_sync(instructions, src_paths, dst_paths, manifest, opts)
+    }
 }
 
 /// Construct the adapter for a given harness.
@@ -596,6 +652,7 @@ pub fn apply_skills_sync(
                         .map(|b| hash_bytes(&b) == desired_hash)
                         .unwrap_or(false));
 
+            let confirmed = opts.confirmed_overwrites.skills.contains(folder_name);
             if already_matches {
                 if is_managed && !opts.dry_run {
                     manifest
@@ -628,7 +685,7 @@ pub fn apply_skills_sync(
                     action: ItemAction::Unchanged,
                     detail: None,
                 });
-            } else if is_managed || opts.force {
+            } else if opts.can_overwrite(is_managed, confirmed) {
                 if !opts.dry_run {
                     fs::remove_dir_all(&target_dir).map_err(|e| SyncError::io(&target_dir, e))?;
                     write_canonical_skill_bundle(
@@ -656,12 +713,18 @@ pub fn apply_skills_sync(
                 report.items.push(ItemOutcome {
                     name: folder_name.clone(),
                     action: ItemAction::Updated,
-                    detail: (!is_managed && opts.force)
-                        .then(|| "adopted existing skill via --force".to_string()),
+                    detail: if !is_managed && opts.force {
+                        Some("adopted existing skill via --force".to_string())
+                    } else if confirmed && (!is_managed || opts.require_explicit_overwrite_confirm)
+                    {
+                        Some("overwrote existing skill (user confirmed)".to_string())
+                    } else {
+                        None
+                    },
                 });
             } else {
                 let msg = format!(
-                    "Skill '{folder_name}' already exists in {} and is not managed by harness-sync; pass --force to overwrite",
+                    "Skill '{folder_name}' already exists in {} and was not confirmed for overwrite; confirm overwrite or pass --force",
                     dst_paths.skills_dir.display()
                 );
                 report.warnings.push(msg.clone());
@@ -800,6 +863,8 @@ where
                 .is_some_and(|m| m.layout != effective_layout);
         let target_exists = !opts.assume_empty_target && target_path.exists();
 
+        let confirmed = opts.confirmed_overwrites.agents.contains(name);
+
         if !target_exists && (!alt_exists || layout_changed) {
             if !opts.dry_run {
                 if let Some(ref prev) = prev_managed {
@@ -845,7 +910,7 @@ where
                     action: ItemAction::Unchanged,
                     detail: None,
                 });
-            } else if is_managed || opts.force {
+            } else if opts.can_overwrite(is_managed, confirmed) {
                 if !opts.dry_run {
                     if let Some(ref prev) = prev_managed {
                         if prev.layout != effective_layout {
@@ -864,12 +929,18 @@ where
                 report.items.push(ItemOutcome {
                     name: name.clone(),
                     action: ItemAction::Updated,
-                    detail: (!is_managed && opts.force)
-                        .then(|| "adopted existing agent via --force".to_string()),
+                    detail: if !is_managed && opts.force {
+                        Some("adopted existing agent via --force".to_string())
+                    } else if confirmed && (!is_managed || opts.require_explicit_overwrite_confirm)
+                    {
+                        Some("overwrote existing agent (user confirmed)".to_string())
+                    } else {
+                        None
+                    },
                 });
             } else {
                 let msg = format!(
-                    "Agent '{name}' already exists at {} and is not managed by harness-sync; pass --force to overwrite",
+                    "Agent '{name}' already exists at {} and was not confirmed for overwrite; confirm overwrite or pass --force",
                     target_path.display()
                 );
                 report.warnings.push(msg.clone());
@@ -880,7 +951,7 @@ where
                 });
             }
         } else if let Some(ref ap) = alt_path {
-            if opts.force {
+            if opts.force || confirmed {
                 if !opts.dry_run {
                     remove_at_layout(name, alt_layout)?;
                     atomic_write(&target_path, &desired_bytes)?;
@@ -895,13 +966,15 @@ where
                 report.items.push(ItemOutcome {
                     name: name.clone(),
                     action: ItemAction::Updated,
-                    detail: Some(
-                        "replaced unmanaged alternate-layout agent via --force".to_string(),
-                    ),
+                    detail: Some(if opts.force {
+                        "replaced unmanaged alternate-layout agent via --force".to_string()
+                    } else {
+                        "replaced existing alternate-layout agent (user confirmed)".to_string()
+                    }),
                 });
             } else {
                 let msg = format!(
-                    "Agent '{name}' already exists at {} (unmanaged); pass --force to overwrite",
+                    "Agent '{name}' already exists at {} (unmanaged); confirm overwrite or pass --force",
                     ap.display()
                 );
                 report.warnings.push(msg.clone());
@@ -993,6 +1066,7 @@ where
                     }
                     Some(existing_val) => {
                         let existing_hash = hash_bytes(&serde_json::to_vec(existing_val)?);
+                        let confirmed = opts.confirmed_overwrites.mcp.contains(name);
                         if existing_hash == desired_hash {
                             if is_managed && !opts.dry_run {
                                 manifest
@@ -1004,7 +1078,7 @@ where
                                 action: ItemAction::Unchanged,
                                 detail: None,
                             });
-                        } else if is_managed || opts.force {
+                        } else if opts.can_overwrite(is_managed, confirmed) {
                             target_servers.insert(name.clone(), entry);
                             if !opts.dry_run {
                                 manifest
@@ -1015,12 +1089,22 @@ where
                             report.items.push(ItemOutcome {
                                 name: name.clone(),
                                 action: ItemAction::Updated,
-                                detail: (!is_managed && opts.force)
-                                    .then(|| "adopted existing entry via --force".to_string()),
+                                detail: if !is_managed && opts.force {
+                                    Some("adopted existing entry via --force".to_string())
+                                } else if confirmed
+                                    && (!is_managed || opts.require_explicit_overwrite_confirm)
+                                {
+                                    Some(
+                                        "overwrote existing MCP server (user confirmed)"
+                                            .to_string(),
+                                    )
+                                } else {
+                                    None
+                                },
                             });
                         } else {
                             let msg = format!(
-                                "MCP server '{name}' already exists in {} and is not managed by harness-sync; pass --force to overwrite",
+                                "MCP server '{name}' already exists in {} and was not confirmed for overwrite; confirm overwrite or pass --force",
                                 target_file_display.display()
                             );
                             report.warnings.push(msg.clone());
@@ -1059,6 +1143,200 @@ where
     }
 
     Ok((report, dirty))
+}
+
+/// Read instruction / rules file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.local.md`) from
+/// the highest-priority existing candidate path in `paths.instructions_read_candidates`.
+pub fn read_instructions_from_candidates(
+    paths: &HarnessPaths,
+) -> Result<ReadInstructionsResult, SyncError> {
+    let mut res = ReadInstructionsResult::default();
+    let mut existing: Vec<PathBuf> = Vec::new();
+    for cand in &paths.instructions_read_candidates {
+        if cand.is_file() && !existing.iter().any(|p| is_same_path(p, cand)) {
+            existing.push(cand.clone());
+        }
+    }
+    let Some(primary) = existing.first() else {
+        return Ok(res);
+    };
+    let content = fs::read_to_string(primary).map_err(|e| SyncError::io(primary, e))?;
+    let name = primary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("AGENTS.md")
+        .to_string();
+    if existing.len() > 1 {
+        let others: Vec<String> = existing[1..]
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        res.warnings.push(format!(
+            "Using {} for {} instructions (also found lower-priority file(s): {})",
+            primary.display(),
+            paths.harness.id(),
+            others.join(", ")
+        ));
+    }
+    res.instructions.insert(
+        name.clone(),
+        CanonicalInstruction {
+            name,
+            source_path: primary.clone(),
+            content,
+            source_warnings: Vec::new(),
+        },
+    );
+    Ok(res)
+}
+
+/// Sync instruction / rules files (`CLAUDE.md` <-> `AGENTS.md` / `GEMINI.md`) non-destructively with
+/// same-path/symlink protection, Antigravity 24 KB limit check, per-item confirmation support, and safe `--prune`.
+pub fn apply_instructions_sync(
+    instructions: &BTreeMap<String, CanonicalInstruction>,
+    src_paths: &HarnessPaths,
+    dst_paths: &HarnessPaths,
+    manifest: &mut SyncManifest,
+    opts: &AdapterWriteOptions,
+) -> Result<CategoryReport, SyncError> {
+    let mut report = CategoryReport::default();
+    let dst_file = &dst_paths.instructions_file;
+    let dst_name = dst_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("AGENTS.md")
+        .to_string();
+
+    if instructions.is_empty() && is_same_path(&src_paths.instructions_file, dst_file) {
+        return Ok(report);
+    }
+
+    let mut active_dst_names = HashSet::new();
+
+    for (src_name, instr) in instructions {
+        report.warnings.extend(instr.source_warnings.clone());
+
+        if is_same_path(&instr.source_path, dst_file) {
+            active_dst_names.insert(dst_name.clone());
+            report.items.push(ItemOutcome {
+                name: dst_name.clone(),
+                action: ItemAction::Unchanged,
+                detail: Some(format!(
+                    "shared instructions file ({}); no copy needed",
+                    dst_file.display()
+                )),
+            });
+            continue;
+        }
+
+        if dst_paths.harness == Harness::Agy && instr.content.len() > 24_000 {
+            report.warnings.push(format!(
+                "Instruction file '{}' is {} bytes; Antigravity caps rule files at 24,000 bytes (24 KB) and truncates excess lines",
+                dst_file.display(),
+                instr.content.len()
+            ));
+        }
+
+        let desired_bytes = instr.content.as_bytes();
+        let desired_hash = hash_bytes(desired_bytes);
+        active_dst_names.insert(dst_name.clone());
+
+        let is_managed = manifest.instructions.contains_key(&dst_name);
+        let target_exists = !opts.assume_empty_target && dst_file.is_file();
+        let confirmed = opts.confirmed_overwrites.instructions.contains(src_name)
+            || opts.confirmed_overwrites.instructions.contains(&dst_name);
+        let outcome_name = if src_name == &dst_name {
+            dst_name.clone()
+        } else {
+            format!("{src_name} -> {dst_name}")
+        };
+
+        if !target_exists {
+            if !opts.dry_run {
+                atomic_write(dst_file, desired_bytes)?;
+                manifest
+                    .instructions
+                    .insert(dst_name.clone(), ManagedInstruction { hash: desired_hash });
+            }
+            report.items.push(ItemOutcome {
+                name: outcome_name,
+                action: ItemAction::Created,
+                detail: Some(dst_file.display().to_string()),
+            });
+        } else {
+            let existing_bytes = fs::read(dst_file).map_err(|e| SyncError::io(dst_file, e))?;
+            let existing_hash = hash_bytes(&existing_bytes);
+            if existing_hash == desired_hash {
+                if is_managed && !opts.dry_run {
+                    manifest
+                        .instructions
+                        .insert(dst_name.clone(), ManagedInstruction { hash: desired_hash });
+                }
+                report.items.push(ItemOutcome {
+                    name: outcome_name,
+                    action: ItemAction::Unchanged,
+                    detail: None,
+                });
+            } else if opts.can_overwrite(is_managed, confirmed) {
+                if !opts.dry_run {
+                    atomic_write(dst_file, desired_bytes)?;
+                    manifest
+                        .instructions
+                        .insert(dst_name.clone(), ManagedInstruction { hash: desired_hash });
+                }
+                report.items.push(ItemOutcome {
+                    name: outcome_name,
+                    action: ItemAction::Updated,
+                    detail: if !is_managed && opts.force {
+                        Some("adopted existing instructions file via --force".to_string())
+                    } else if confirmed && (!is_managed || opts.require_explicit_overwrite_confirm)
+                    {
+                        Some("overwrote existing instructions file (user confirmed)".to_string())
+                    } else {
+                        Some(dst_file.display().to_string())
+                    },
+                });
+            } else {
+                let msg = format!(
+                    "Instruction file '{}' already exists at {} and was not confirmed for overwrite; confirm overwrite or pass --force",
+                    dst_name,
+                    dst_file.display()
+                );
+                report.warnings.push(msg.clone());
+                report.items.push(ItemOutcome {
+                    name: outcome_name,
+                    action: ItemAction::SkippedConflict,
+                    detail: Some(msg),
+                });
+            }
+        }
+    }
+
+    if opts.prune && !opts.assume_empty_target {
+        let to_prune: Vec<String> = manifest
+            .instructions
+            .keys()
+            .filter(|k| !active_dst_names.contains(*k))
+            .cloned()
+            .collect();
+        for name in to_prune {
+            if !opts.dry_run {
+                if let Ok(meta) = fs::symlink_metadata(dst_file) {
+                    if meta.file_type().is_symlink() || meta.is_file() {
+                        fs::remove_file(dst_file).map_err(|e| SyncError::io(dst_file, e))?;
+                    }
+                }
+                manifest.instructions.remove(&name);
+            }
+            report.items.push(ItemOutcome {
+                name,
+                action: ItemAction::Pruned,
+                detail: None,
+            });
+        }
+    }
+
+    Ok(report)
 }
 
 /// Build an `npx -y mcp-remote <url> [--header K: V ...]` stdio JSON entry for bridging legacy SSE.
@@ -1173,6 +1451,12 @@ pub struct ScopeCleanPlan {
     pub plugins_shared_skip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugins_shared_file_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions_file: Option<PathBuf>,
+    #[serde(default)]
+    pub instructions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions_shared_skip: Option<String>,
 }
 
 /// Consolidated `--clean` plan for one target harness across all selected scopes.
@@ -1192,6 +1476,8 @@ pub struct ScopeCleanReport {
     pub removed_mcp_servers: Vec<String>,
     #[serde(default)]
     pub removed_plugins: Vec<String>,
+    #[serde(default)]
+    pub removed_instructions: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -1336,6 +1622,32 @@ pub fn inspect_scope_clean_plan(
         }
     }
 
+    if categories.contains(&Category::Instructions) {
+        let shared_with_source =
+            is_same_path(&src_paths.instructions_file, &dst_paths.instructions_file)
+                || src_paths
+                    .instructions_read_candidates
+                    .iter()
+                    .any(|cand| cand.exists() && is_same_path(cand, &dst_paths.instructions_file));
+        if shared_with_source {
+            plan.instructions_shared_skip = Some(format!(
+                "Skipped removing shared instructions file {} (same path as source harness)",
+                dst_paths.instructions_file.display()
+            ));
+        } else {
+            plan.instructions_file = Some(dst_paths.instructions_file.clone());
+            if fs::symlink_metadata(&dst_paths.instructions_file).is_ok() {
+                let fname = dst_paths
+                    .instructions_file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("AGENTS.md")
+                    .to_string();
+                plan.instructions = vec![fname];
+            }
+        }
+    }
+
     Ok(plan)
 }
 
@@ -1363,6 +1675,9 @@ pub fn execute_scope_clean(
         report.warnings.push(w.clone());
     }
     if let Some(ref w) = plan.plugins_shared_skip {
+        report.warnings.push(w.clone());
+    }
+    if let Some(ref w) = plan.instructions_shared_skip {
         report.warnings.push(w.clone());
     }
 
@@ -1404,6 +1719,20 @@ pub fn execute_scope_clean(
             manifest.plugins.clear();
         }
         report.removed_plugins = removed;
+    }
+
+    if plan.instructions_shared_skip.is_none() {
+        if let Some(ref file_path) = plan.instructions_file {
+            if !dry_run {
+                if let Ok(meta) = fs::symlink_metadata(file_path) {
+                    if meta.file_type().is_symlink() || meta.is_file() {
+                        fs::remove_file(file_path).map_err(|e| SyncError::io(file_path, e))?;
+                    }
+                }
+                manifest.instructions.clear();
+            }
+            report.removed_instructions = plan.instructions.clone();
+        }
     }
 
     Ok(report)

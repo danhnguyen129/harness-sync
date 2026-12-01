@@ -7,8 +7,9 @@ use serde_yaml::Mapping;
 use walkdir::WalkDir;
 
 use crate::adapters::plugins::{
-    extract_manifest_metadata, load_plugin_contents_from_dir, stage_opencode_plugin,
-    ReadPluginsResult,
+    check_plugin_compatibility, extract_manifest_metadata, infer_is_lsp_plugin,
+    load_plugin_contents_from_dir, stage_opencode_plugin, summarize_plugin_dir,
+    PluginCompatibility, ReadPluginsResult,
 };
 use crate::adapters::{
     apply_agent_files_sync, apply_json_mcp_map_merge, discover_legacy_commands_as_skills,
@@ -549,7 +550,9 @@ impl HarnessAdapter for OpenCodeAdapter {
                     manifest_obj.as_ref(),
                     opts.include_commands,
                 )?;
-                res.warnings.extend(contents.warnings);
+                res.warnings.extend(contents.warnings.clone());
+                let is_lsp_plugin =
+                    infer_is_lsp_plugin(&name, description.as_deref(), &p, &contents);
                 res.plugins.insert(
                     name.clone(),
                     CanonicalPlugin {
@@ -571,6 +574,8 @@ impl HarnessAdapter for OpenCodeAdapter {
                         rules_files: contents.rules_files,
                         opencode_plugin_files: contents.opencode_plugin_files,
                         pi_extension_files: contents.pi_extension_files,
+                        lsp_servers: contents.lsp_servers,
+                        is_lsp_plugin,
                         source_warnings: Vec::new(),
                     },
                 );
@@ -605,6 +610,8 @@ impl HarnessAdapter for OpenCodeAdapter {
                         rules_files: Vec::new(),
                         opencode_plugin_files: vec![p],
                         pi_extension_files: Vec::new(),
+                        lsp_servers: Vec::new(),
+                        is_lsp_plugin: false,
                         source_warnings: Vec::new(),
                     },
                 );
@@ -630,103 +637,54 @@ impl HarnessAdapter for OpenCodeAdapter {
         let mut active_names = HashSet::new();
 
         for (name, plugin) in plugins {
+            if let PluginCompatibility::Incompatible { reason } =
+                check_plugin_compatibility(plugin, Harness::Opencode)
+            {
+                report.items.push(ItemOutcome {
+                    name: name.clone(),
+                    action: ItemAction::SkippedUnsupported,
+                    detail: Some(reason),
+                });
+                continue;
+            }
+
             active_names.insert(name.clone());
-            let stage_tmp = tempfile::TempDir::new().map_err(|e| SyncError::io("<tempdir>", e))?;
-            let (has_bundle, stage_warnings) =
-                stage_opencode_plugin(plugin, stage_tmp.path(), opts)?;
-            report.warnings.extend(stage_warnings);
+            let staged = stage_and_hash_opencode_plugin(plugin, dst_paths, opts)?;
+            report.warnings.extend(staged.stage_warnings);
 
-            // Compute deterministic combined hash over staged bundle + any native JS/TS module files
-            let mut hash_input = Vec::new();
-            let mut desired_entries: Vec<String> = Vec::new();
-            if has_bundle {
-                let b_hash = hash_directory_with_override(stage_tmp.path(), None)?;
-                hash_input.extend_from_slice(b_hash.as_bytes());
-                desired_entries.push(plugin.name.clone());
-            }
-            let mut native_files: Vec<(String, Vec<u8>)> = Vec::new();
-            for src_file in &plugin.opencode_plugin_files {
-                if let Some(fname) = src_file.file_name().and_then(|n| n.to_str()) {
-                    let bytes = fs::read(src_file).map_err(|e| SyncError::io(src_file, e))?;
-                    hash_input.extend_from_slice(fname.as_bytes());
-                    hash_input.extend_from_slice(&bytes);
-                    desired_entries.push(fname.to_string());
-                    native_files.push((fname.to_string(), bytes));
-                }
-            }
-            let desired_hash = hash_bytes(&hash_input);
             let is_managed = manifest.plugins.contains_key(name);
-
-            // Check existing state
-            let any_exists = !opts.assume_empty_target
-                && desired_entries
-                    .iter()
-                    .any(|e| dst_paths.plugins_dir.join(e).exists());
-            let all_exist = !opts.assume_empty_target
-                && !desired_entries.is_empty()
-                && desired_entries
-                    .iter()
-                    .all(|e| dst_paths.plugins_dir.join(e).exists());
-
-            let existing_matches = if all_exist {
-                let mut ex_input = Vec::new();
-                let mut ok = true;
-                if has_bundle {
-                    let bdir = dst_paths.plugins_dir.join(&plugin.name);
-                    if bdir.is_dir() {
-                        if let Ok(h) = hash_directory_with_override(&bdir, None) {
-                            ex_input.extend_from_slice(h.as_bytes());
-                        } else {
-                            ok = false;
-                        }
-                    } else {
-                        ok = false;
-                    }
-                }
-                for (fname, _) in &native_files {
-                    let fp = dst_paths.plugins_dir.join(fname);
-                    if let Ok(b) = fs::read(&fp) {
-                        ex_input.extend_from_slice(fname.as_bytes());
-                        ex_input.extend_from_slice(&b);
-                    } else {
-                        ok = false;
-                    }
-                }
-                ok && hash_bytes(&ex_input) == desired_hash
-            } else {
-                false
-            };
+            let confirmed = opts.confirmed_overwrites.plugins.contains(name);
 
             let summary = format!(
                 "v{}, {} skill(s), {} JS/TS module(s)",
                 plugin.version,
                 plugin.skills.len(),
-                native_files.len()
+                staged.native_files.len()
             );
 
-            if !any_exists {
+            if !staged.any_exists {
                 if !opts.dry_run {
-                    if has_bundle {
+                    if staged.has_bundle {
                         let target_dir = dst_paths.plugins_dir.join(&plugin.name);
                         let mut copy_warns = Vec::new();
                         copy_dir_recursive_with_override(
-                            stage_tmp.path(),
+                            staged.stage_tmp.path(),
                             &target_dir,
                             None,
                             &mut copy_warns,
                         )?;
                         report.warnings.extend(copy_warns);
                     }
-                    for (fname, bytes) in &native_files {
+                    for (fname, bytes) in &staged.native_files {
                         atomic_write(&dst_paths.plugins_dir.join(fname), bytes)?;
                     }
                     manifest.plugins.insert(
                         name.clone(),
                         ManagedPlugin {
-                            hash: desired_hash,
+                            hash: staged.desired_hash,
                             version: Some(plugin.version.clone()),
                             registry_key: None,
-                            entries: desired_entries,
+                            entries: staged.desired_entries,
                         },
                     );
                 }
@@ -735,15 +693,15 @@ impl HarnessAdapter for OpenCodeAdapter {
                     action: ItemAction::Created,
                     detail: Some(summary),
                 });
-            } else if existing_matches {
+            } else if staged.existing_matches {
                 if !opts.dry_run && is_managed {
                     manifest.plugins.insert(
                         name.clone(),
                         ManagedPlugin {
-                            hash: desired_hash,
+                            hash: staged.desired_hash,
                             version: Some(plugin.version.clone()),
                             registry_key: None,
-                            entries: desired_entries,
+                            entries: staged.desired_entries,
                         },
                     );
                 }
@@ -752,9 +710,9 @@ impl HarnessAdapter for OpenCodeAdapter {
                     action: ItemAction::Unchanged,
                     detail: None,
                 });
-            } else if is_managed || opts.force {
+            } else if opts.can_overwrite(is_managed, confirmed) {
                 if !opts.dry_run {
-                    if has_bundle {
+                    if staged.has_bundle {
                         let target_dir = dst_paths.plugins_dir.join(&plugin.name);
                         if target_dir.exists() {
                             remove_dir_entries_safely(
@@ -764,34 +722,41 @@ impl HarnessAdapter for OpenCodeAdapter {
                         }
                         let mut copy_warns = Vec::new();
                         copy_dir_recursive_with_override(
-                            stage_tmp.path(),
+                            staged.stage_tmp.path(),
                             &target_dir,
                             None,
                             &mut copy_warns,
                         )?;
                         report.warnings.extend(copy_warns);
                     }
-                    for (fname, bytes) in &native_files {
+                    for (fname, bytes) in &staged.native_files {
                         atomic_write(&dst_paths.plugins_dir.join(fname), bytes)?;
                     }
                     manifest.plugins.insert(
                         name.clone(),
                         ManagedPlugin {
-                            hash: desired_hash,
+                            hash: staged.desired_hash,
                             version: Some(plugin.version.clone()),
                             registry_key: None,
-                            entries: desired_entries,
+                            entries: staged.desired_entries,
                         },
                     );
                 }
                 report.items.push(ItemOutcome {
                     name: name.clone(),
                     action: ItemAction::Updated,
-                    detail: Some(summary),
+                    detail: Some(if !is_managed && opts.force {
+                        format!("adopted existing plugin via --force ({summary})")
+                    } else if confirmed && (!is_managed || opts.require_explicit_overwrite_confirm)
+                    {
+                        format!("overwrote existing plugin (user confirmed: {summary})")
+                    } else {
+                        summary
+                    }),
                 });
             } else {
                 let msg = format!(
-                    "Plugin '{name}' already exists in {} and is not managed by harness-sync; pass --force to overwrite",
+                    "Plugin '{name}' already exists in {} and was not confirmed for overwrite; confirm overwrite or pass --force",
                     dst_paths.plugins_dir.display()
                 );
                 report.warnings.push(msg.clone());
@@ -871,6 +836,121 @@ impl HarnessAdapter for OpenCodeAdapter {
         }
         Ok(names)
     }
+
+    fn inspect_target_plugin(
+        &self,
+        plugin: &CanonicalPlugin,
+        dst_paths: &HarnessPaths,
+        opts: &AdapterWriteOptions,
+    ) -> Result<Option<(PathBuf, bool, String)>, SyncError> {
+        let staged = stage_and_hash_opencode_plugin(plugin, dst_paths, opts)?;
+        if !staged.any_exists {
+            return Ok(None);
+        }
+        let target_path = if staged.has_bundle && dst_paths.plugins_dir.join(&plugin.name).exists()
+        {
+            dst_paths.plugins_dir.join(&plugin.name)
+        } else if let Some(first) = staged.desired_entries.first() {
+            dst_paths.plugins_dir.join(first)
+        } else {
+            dst_paths.plugins_dir.clone()
+        };
+        let summary = if target_path.is_dir() {
+            summarize_plugin_dir(&target_path)
+        } else {
+            format!("{} JS/TS plugin file(s)", staged.native_files.len())
+        };
+        Ok(Some((target_path, staged.existing_matches, summary)))
+    }
+}
+
+struct StagedOpenCodePlugin {
+    stage_tmp: tempfile::TempDir,
+    has_bundle: bool,
+    stage_warnings: Vec<String>,
+    native_files: Vec<(String, Vec<u8>)>,
+    desired_entries: Vec<String>,
+    desired_hash: String,
+    any_exists: bool,
+    existing_matches: bool,
+}
+
+fn stage_and_hash_opencode_plugin(
+    plugin: &CanonicalPlugin,
+    dst_paths: &HarnessPaths,
+    opts: &AdapterWriteOptions,
+) -> Result<StagedOpenCodePlugin, SyncError> {
+    let stage_tmp = tempfile::TempDir::new().map_err(|e| SyncError::io("<tempdir>", e))?;
+    let (has_bundle, stage_warnings) = stage_opencode_plugin(plugin, stage_tmp.path(), opts)?;
+
+    let mut hash_input = Vec::new();
+    let mut desired_entries: Vec<String> = Vec::new();
+    if has_bundle {
+        let b_hash = hash_directory_with_override(stage_tmp.path(), None)?;
+        hash_input.extend_from_slice(b_hash.as_bytes());
+        desired_entries.push(plugin.name.clone());
+    }
+    let mut native_files: Vec<(String, Vec<u8>)> = Vec::new();
+    for src_file in &plugin.opencode_plugin_files {
+        if let Some(fname) = src_file.file_name().and_then(|n| n.to_str()) {
+            let bytes = fs::read(src_file).map_err(|e| SyncError::io(src_file, e))?;
+            hash_input.extend_from_slice(fname.as_bytes());
+            hash_input.extend_from_slice(&bytes);
+            desired_entries.push(fname.to_string());
+            native_files.push((fname.to_string(), bytes));
+        }
+    }
+    let desired_hash = hash_bytes(&hash_input);
+
+    let any_exists = !opts.assume_empty_target
+        && desired_entries
+            .iter()
+            .any(|e| dst_paths.plugins_dir.join(e).exists());
+    let all_exist = !opts.assume_empty_target
+        && !desired_entries.is_empty()
+        && desired_entries
+            .iter()
+            .all(|e| dst_paths.plugins_dir.join(e).exists());
+
+    let existing_matches = if all_exist {
+        let mut ex_input = Vec::new();
+        let mut ok = true;
+        if has_bundle {
+            let bdir = dst_paths.plugins_dir.join(&plugin.name);
+            if bdir.is_dir() {
+                if let Ok(h) = hash_directory_with_override(&bdir, None) {
+                    ex_input.extend_from_slice(h.as_bytes());
+                } else {
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+        }
+        for (fname, _) in &native_files {
+            let fp = dst_paths.plugins_dir.join(fname);
+            if let Ok(b) = fs::read(&fp) {
+                ex_input.extend_from_slice(fname.as_bytes());
+                ex_input.extend_from_slice(&b);
+            } else {
+                ok = false;
+            }
+        }
+        ok && hash_bytes(&ex_input) == desired_hash
+    } else {
+        false
+    };
+
+    Ok(StagedOpenCodePlugin {
+        stage_tmp,
+        has_bundle,
+        stage_warnings,
+        native_files,
+        desired_entries,
+        desired_hash,
+        any_exists,
+        existing_matches,
+    })
 }
 
 fn read_opencode_json_or_empty(path: &Path) -> Result<Map<String, Value>, SyncError> {
@@ -1461,6 +1541,9 @@ mod tests {
             cli_skills_dir: None,
             shared_gemini_skills_dir: None,
             workspace_root: None,
+            instructions_file: oc_dir.join("AGENTS.md"),
+            instructions_read_candidates: vec![oc_dir.join("AGENTS.md")],
+            plugin_marketplaces_dir: None,
         };
 
         let adapter = OpenCodeAdapter;

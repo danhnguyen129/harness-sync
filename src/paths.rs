@@ -41,6 +41,12 @@ pub struct HarnessPaths {
     pub shared_gemini_skills_dir: Option<PathBuf>,
     /// Project workspace root (for `.gitignore` checks).
     pub workspace_root: Option<PathBuf>,
+    /// Target instruction / rules file written by sync (`CLAUDE.md` or `AGENTS.md`).
+    pub instructions_file: PathBuf,
+    /// Ordered candidate instruction / rules files checked when reading from a source harness.
+    pub instructions_read_candidates: Vec<PathBuf>,
+    /// Optional plugin marketplaces root (Claude `~/.claude/plugins/marketplaces/`).
+    pub plugin_marketplaces_dir: Option<PathBuf>,
 }
 
 /// Overrides supplied via CLI flags or environment variables across all 5 harnesses.
@@ -153,6 +159,7 @@ pub fn resolve_harness_global(
     match harness {
         Harness::Claude => {
             let (claude_home, claude_json) = overrides.resolve_claude_global()?;
+            let instr_file = claude_home.join("CLAUDE.md");
             Ok(HarnessPaths {
                 harness,
                 scope_label: "global".to_string(),
@@ -173,11 +180,25 @@ pub fn resolve_harness_global(
                 cli_skills_dir: None,
                 shared_gemini_skills_dir: None,
                 workspace_root: None,
+                instructions_read_candidates: vec![
+                    instr_file.clone(),
+                    claude_home.join("AGENTS.md"),
+                ],
+                instructions_file: instr_file,
+                plugin_marketplaces_dir: Some(claude_home.join("plugins").join("marketplaces")),
                 root_dir: claude_home,
             })
         }
         Harness::Agy => {
             let (agy_global, agy_cli, shared_gemini_skills) = overrides.resolve_agy_global()?;
+            let instr_file = agy_global.join("AGENTS.md");
+            let mut candidates = vec![instr_file.clone(), agy_global.join("GEMINI.md")];
+            if agy_global.file_name().and_then(|n| n.to_str()) == Some("config") {
+                if let Some(parent) = agy_global.parent() {
+                    candidates.push(parent.join("AGENTS.md"));
+                    candidates.push(parent.join("GEMINI.md"));
+                }
+            }
             Ok(HarnessPaths {
                 harness,
                 scope_label: "global".to_string(),
@@ -196,11 +217,15 @@ pub fn resolve_harness_global(
                 cli_skills_dir: Some(agy_cli.join("skills")),
                 shared_gemini_skills_dir: Some(shared_gemini_skills),
                 workspace_root: None,
+                instructions_read_candidates: candidates,
+                instructions_file: instr_file,
+                plugin_marketplaces_dir: None,
                 root_dir: agy_global,
             })
         }
         Harness::Codex => {
             let (codex_home, codex_skills) = overrides.resolve_codex_global()?;
+            let instr_file = codex_home.join("AGENTS.md");
             Ok(HarnessPaths {
                 harness,
                 scope_label: "global".to_string(),
@@ -219,11 +244,18 @@ pub fn resolve_harness_global(
                 cli_skills_dir: None,
                 shared_gemini_skills_dir: None,
                 workspace_root: None,
+                instructions_read_candidates: vec![
+                    instr_file.clone(),
+                    codex_home.join("AGENTS.override.md"),
+                ],
+                instructions_file: instr_file,
+                plugin_marketplaces_dir: None,
                 root_dir: codex_home,
             })
         }
         Harness::Pi => {
             let pi_dir = overrides.resolve_pi_global()?;
+            let instr_file = pi_dir.join("AGENTS.md");
             Ok(HarnessPaths {
                 harness,
                 scope_label: "global".to_string(),
@@ -242,12 +274,16 @@ pub fn resolve_harness_global(
                 cli_skills_dir: None,
                 shared_gemini_skills_dir: None,
                 workspace_root: None,
+                instructions_read_candidates: vec![instr_file.clone(), pi_dir.join("CLAUDE.md")],
+                instructions_file: instr_file,
+                plugin_marketplaces_dir: None,
                 root_dir: pi_dir,
             })
         }
         Harness::Opencode => {
             let oc_dir = overrides.resolve_opencode_global()?;
             let mcp_file = pick_opencode_global_config(&oc_dir);
+            let instr_file = oc_dir.join("AGENTS.md");
             Ok(HarnessPaths {
                 harness,
                 scope_label: "global".to_string(),
@@ -266,6 +302,9 @@ pub fn resolve_harness_global(
                 cli_skills_dir: None,
                 shared_gemini_skills_dir: None,
                 workspace_root: None,
+                instructions_read_candidates: vec![instr_file.clone(), oc_dir.join("CLAUDE.md")],
+                instructions_file: instr_file,
+                plugin_marketplaces_dir: None,
                 root_dir: oc_dir,
             })
         }
@@ -303,6 +342,23 @@ pub fn resolve_harness_project(
             } else {
                 claude_dir.join("settings.json")
             };
+            let (instr_file, instr_candidates) = if scope_label == "local" {
+                let local_instr = abs_dir.join("CLAUDE.local.md");
+                (
+                    local_instr.clone(),
+                    vec![
+                        local_instr,
+                        abs_dir.join("CLAUDE.md"),
+                        claude_dir.join("CLAUDE.md"),
+                    ],
+                )
+            } else {
+                let proj_instr = abs_dir.join("CLAUDE.md");
+                (
+                    proj_instr.clone(),
+                    vec![proj_instr, claude_dir.join("CLAUDE.md")],
+                )
+            };
             Ok(HarnessPaths {
                 harness,
                 scope_label: scope_label.to_string(),
@@ -325,12 +381,22 @@ pub fn resolve_harness_project(
                 ],
                 cli_skills_dir: None,
                 shared_gemini_skills_dir: None,
+                instructions_file: instr_file,
+                instructions_read_candidates: instr_candidates,
+                plugin_marketplaces_dir: Some(claude_home.join("plugins").join("marketplaces")),
                 workspace_root: Some(abs_dir),
                 root_dir: claude_dir,
             })
         }
         Harness::Agy => {
             let agy_dir = abs_dir.join(".agents");
+            let instr_file = abs_dir.join("AGENTS.md");
+            let instr_candidates = vec![
+                instr_file.clone(),
+                abs_dir.join("GEMINI.md"),
+                agy_dir.join("AGENTS.md"),
+                agy_dir.join("GEMINI.md"),
+            ];
             Ok(HarnessPaths {
                 harness,
                 scope_label: scope_label.to_string(),
@@ -348,12 +414,17 @@ pub fn resolve_harness_project(
                 settings_files: vec![],
                 cli_skills_dir: None,
                 shared_gemini_skills_dir: None,
+                instructions_file: instr_file,
+                instructions_read_candidates: instr_candidates,
+                plugin_marketplaces_dir: None,
                 workspace_root: Some(abs_dir),
                 root_dir: agy_dir,
             })
         }
         Harness::Codex => {
             let codex_dir = abs_dir.join(".codex");
+            let instr_file = abs_dir.join("AGENTS.md");
+            let instr_candidates = vec![instr_file.clone(), abs_dir.join("AGENTS.override.md")];
             Ok(HarnessPaths {
                 harness,
                 scope_label: scope_label.to_string(),
@@ -371,12 +442,17 @@ pub fn resolve_harness_project(
                 settings_files: vec![],
                 cli_skills_dir: None,
                 shared_gemini_skills_dir: None,
+                instructions_file: instr_file,
+                instructions_read_candidates: instr_candidates,
+                plugin_marketplaces_dir: None,
                 workspace_root: Some(abs_dir),
                 root_dir: codex_dir,
             })
         }
         Harness::Pi => {
             let pi_dir = abs_dir.join(".pi");
+            let instr_file = abs_dir.join("AGENTS.md");
+            let instr_candidates = vec![instr_file.clone()];
             Ok(HarnessPaths {
                 harness,
                 scope_label: scope_label.to_string(),
@@ -394,6 +470,9 @@ pub fn resolve_harness_project(
                 settings_files: vec![],
                 cli_skills_dir: None,
                 shared_gemini_skills_dir: None,
+                instructions_file: instr_file,
+                instructions_read_candidates: instr_candidates,
+                plugin_marketplaces_dir: None,
                 workspace_root: Some(abs_dir),
                 root_dir: pi_dir,
             })
@@ -401,6 +480,8 @@ pub fn resolve_harness_project(
         Harness::Opencode => {
             let oc_dir = abs_dir.join(".opencode");
             let mcp_file = pick_opencode_project_config(&abs_dir);
+            let instr_file = abs_dir.join("AGENTS.md");
+            let instr_candidates = vec![instr_file.clone()];
             Ok(HarnessPaths {
                 harness,
                 scope_label: scope_label.to_string(),
@@ -418,6 +499,9 @@ pub fn resolve_harness_project(
                 settings_files: vec![],
                 cli_skills_dir: None,
                 shared_gemini_skills_dir: None,
+                instructions_file: instr_file,
+                instructions_read_candidates: instr_candidates,
+                plugin_marketplaces_dir: None,
                 workspace_root: Some(abs_dir),
                 root_dir: oc_dir,
             })
@@ -515,6 +599,10 @@ mod tests {
         let cg = resolve_harness_global(Harness::Claude, &overrides).unwrap();
         assert_eq!(cg.skills_dir, tmp.path().join(".claude/skills"));
         assert_eq!(cg.mcp_file, tmp.path().join(".claude.json"));
+        assert_eq!(cg.instructions_file, tmp.path().join(".claude/CLAUDE.md"));
+        let cp =
+            resolve_harness_project(Harness::Claude, Some(&proj), "project", &overrides).unwrap();
+        assert_eq!(cp.instructions_file, proj.join("CLAUDE.md"));
 
         // Antigravity
         let ag = resolve_harness_global(Harness::Agy, &overrides).unwrap();
@@ -522,27 +610,36 @@ mod tests {
             ag.mcp_file,
             tmp.path().join(".gemini/config/mcp_config.json")
         );
+        assert_eq!(
+            ag.instructions_file,
+            tmp.path().join(".gemini/config/AGENTS.md")
+        );
         let ap = resolve_harness_project(Harness::Agy, Some(&proj), "project", &overrides).unwrap();
         assert_eq!(ap.skills_dir, proj.join(".agents/skills"));
+        assert_eq!(ap.instructions_file, proj.join("AGENTS.md"));
 
         // Codex
         let xg = resolve_harness_global(Harness::Codex, &overrides).unwrap();
         assert_eq!(xg.skills_dir, tmp.path().join(".agents/skills"));
         assert_eq!(xg.agents_dir, tmp.path().join(".codex/agents"));
         assert_eq!(xg.mcp_file, tmp.path().join(".codex/config.toml"));
+        assert_eq!(xg.instructions_file, tmp.path().join(".codex/AGENTS.md"));
         let xp =
             resolve_harness_project(Harness::Codex, Some(&proj), "project", &overrides).unwrap();
         assert_eq!(xp.skills_dir, proj.join(".agents/skills"));
         assert_eq!(xp.agents_dir, proj.join(".codex/agents"));
         assert_eq!(xp.mcp_file, proj.join(".codex/config.toml"));
+        assert_eq!(xp.instructions_file, proj.join("AGENTS.md"));
 
         // Pi
         let pg = resolve_harness_global(Harness::Pi, &overrides).unwrap();
         assert_eq!(pg.skills_dir, tmp.path().join(".pi/agent/skills"));
         assert_eq!(pg.agents_dir, tmp.path().join(".pi/agent/agents"));
         assert_eq!(pg.mcp_file, tmp.path().join(".pi/agent/mcp.json"));
+        assert_eq!(pg.instructions_file, tmp.path().join(".pi/agent/AGENTS.md"));
         let pp = resolve_harness_project(Harness::Pi, Some(&proj), "project", &overrides).unwrap();
         assert_eq!(pp.mcp_file, proj.join(".pi/mcp.json"));
+        assert_eq!(pp.instructions_file, proj.join("AGENTS.md"));
 
         // OpenCode
         let og = resolve_harness_global(Harness::Opencode, &overrides).unwrap();
@@ -552,9 +649,14 @@ mod tests {
             og.mcp_file,
             tmp.path().join(".config/opencode/opencode.json")
         );
+        assert_eq!(
+            og.instructions_file,
+            tmp.path().join(".config/opencode/AGENTS.md")
+        );
         let op =
             resolve_harness_project(Harness::Opencode, Some(&proj), "project", &overrides).unwrap();
         assert_eq!(op.mcp_file, proj.join("opencode.json"));
+        assert_eq!(op.instructions_file, proj.join("AGENTS.md"));
     }
 
     #[test]

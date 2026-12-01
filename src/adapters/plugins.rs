@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,7 +26,7 @@ use crate::fs_utils::{
 };
 use crate::model::{
     rewrite_canonical_mcp_var, AgentMode, CanonicalAgent, CanonicalMcpServer, CanonicalPlugin,
-    CanonicalSkill, CategoryReport, ItemAction, ItemOutcome, OpenCodeSchema,
+    CanonicalSkill, CategoryReport, Harness, ItemAction, ItemOutcome, OpenCodeSchema,
 };
 use crate::state::{ManagedPlugin, SyncManifest};
 
@@ -45,6 +45,8 @@ pub struct LoadedPluginContents {
     pub rules_files: Vec<PathBuf>,
     pub opencode_plugin_files: Vec<PathBuf>,
     pub pi_extension_files: Vec<PathBuf>,
+    pub lsp_servers: Vec<String>,
+    pub is_lsp_plugin: bool,
     pub warnings: Vec<String>,
 }
 
@@ -287,7 +289,231 @@ pub fn load_plugin_contents_from_dir(
         collect_js_ts_files(&ext_dir, &mut seen_ext, &mut out.pi_extension_files);
     }
 
+    // 8. Language Server Protocol (LSP) definitions (`.lsp.json`, `lsp.json`, or manifest `lspServers`)
+    let mut lsp_set: BTreeSet<String> = BTreeSet::new();
+    for lsp_filename in [".lsp.json", "lsp.json"] {
+        let lsp_path = source_dir.join(lsp_filename);
+        if lsp_path.is_file() {
+            out.is_lsp_plugin = true;
+            if let Ok(obj) = read_json_object_or_empty(&lsp_path) {
+                if let Some(inner) = obj.get("lspServers").and_then(|v| v.as_object()) {
+                    lsp_set.extend(inner.keys().cloned());
+                } else {
+                    lsp_set.extend(obj.keys().cloned());
+                }
+            }
+        }
+    }
+    if let Some(lsp_val) = manifest_json.and_then(|m| m.get("lspServers")) {
+        match lsp_val {
+            Value::Object(m) => {
+                out.is_lsp_plugin = true;
+                lsp_set.extend(m.keys().cloned());
+            }
+            Value::String(rel) if !rel.trim().is_empty() => {
+                out.is_lsp_plugin = true;
+                let rel_path = source_dir.join(rel.trim().trim_start_matches("./"));
+                if rel_path.is_file() {
+                    if let Ok(obj) = read_json_object_or_empty(&rel_path) {
+                        lsp_set.extend(obj.keys().cloned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.lsp_servers = lsp_set.into_iter().collect();
+
     Ok(out)
+}
+
+/// Infer whether a plugin is an LSP (Language Server Protocol) plugin even when `strict: false`
+/// leaves only a `README.md` in the local cache directory.
+pub fn infer_is_lsp_plugin(
+    name: &str,
+    description: Option<&str>,
+    source_dir: &Path,
+    contents: &LoadedPluginContents,
+) -> bool {
+    if contents.is_lsp_plugin || !contents.lsp_servers.is_empty() {
+        return true;
+    }
+    let has_portable = !contents.skills.is_empty()
+        || !contents.agents.is_empty()
+        || !contents.mcp_servers.is_empty()
+        || !contents.rules_files.is_empty()
+        || !contents.opencode_plugin_files.is_empty()
+        || !contents.pi_extension_files.is_empty();
+    if has_portable {
+        return false;
+    }
+
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name.ends_with("-lsp")
+        || lower_name.ends_with("_lsp")
+        || lower_name == "lsp"
+        || lower_name.contains("-lsp-")
+        || lower_name.contains("language-server")
+    {
+        return true;
+    }
+    if description.is_some_and(|d| d.to_ascii_lowercase().contains("language server")) {
+        return true;
+    }
+    let readme = source_dir.join("README.md");
+    if readme.is_file() {
+        if let Ok(text) = fs::read_to_string(&readme) {
+            let head: String = text.lines().take(12).collect::<Vec<_>>().join(" ");
+            if head.to_ascii_lowercase().contains("language server") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compatibility classification for cloning a `CanonicalPlugin` onto a specific target harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginCompatibility {
+    Compatible,
+    Incompatible { reason: String },
+}
+
+/// Determine whether `plugin` contains capabilities supported by `target`.
+pub fn check_plugin_compatibility(
+    plugin: &CanonicalPlugin,
+    target: Harness,
+) -> PluginCompatibility {
+    let has_declarative = !plugin.skills.is_empty()
+        || !plugin.agents.is_empty()
+        || !plugin.mcp_servers.is_empty()
+        || !plugin.rules_files.is_empty();
+    if has_declarative {
+        return PluginCompatibility::Compatible;
+    }
+    if target == Harness::Opencode && !plugin.opencode_plugin_files.is_empty() {
+        return PluginCompatibility::Compatible;
+    }
+    if target == Harness::Pi && !plugin.pi_extension_files.is_empty() {
+        return PluginCompatibility::Compatible;
+    }
+    if target == Harness::Claude && (!plugin.lsp_servers.is_empty() || plugin.is_lsp_plugin) {
+        return PluginCompatibility::Compatible;
+    }
+
+    let reason = if !plugin.lsp_servers.is_empty() || plugin.is_lsp_plugin {
+        if target == Harness::Opencode {
+            "LSP plugin (Claude-only; OpenCode configures built-in LSP in opencode.json)"
+                .to_string()
+        } else {
+            format!("LSP plugin (Claude-only; not supported by {})", target.id())
+        }
+    } else if plugin.hooks_file.is_some() {
+        format!(
+            "Hooks/UI-only plugin (harness-specific; not portable to {})",
+            target.id()
+        )
+    } else if !plugin.opencode_plugin_files.is_empty() {
+        format!("OpenCode JS/TS plugin (not supported by {})", target.id())
+    } else if !plugin.pi_extension_files.is_empty() {
+        format!("Pi extension plugin (not supported by {})", target.id())
+    } else {
+        format!("No portable skills/agents/MCP/rules for {}", target.id())
+    };
+    PluginCompatibility::Incompatible { reason }
+}
+
+/// Partition `targets` into `(supported_targets, unsupported_with_reasons)` for `plugin`.
+pub fn check_plugin_compatibility_for_targets(
+    plugin: &CanonicalPlugin,
+    targets: &[Harness],
+) -> (Vec<Harness>, Vec<(Harness, String)>) {
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    for &t in targets {
+        match check_plugin_compatibility(plugin, t) {
+            PluginCompatibility::Compatible => supported.push(t),
+            PluginCompatibility::Incompatible { reason } => unsupported.push((t, reason)),
+        }
+    }
+    (supported, unsupported)
+}
+
+/// Format a concise single-line reason when a plugin is unsupported across target harnesses.
+pub fn summarize_incompatible_plugin_reason(
+    plugin: &CanonicalPlugin,
+    unsupported: &[(Harness, String)],
+) -> String {
+    let targets_list = unsupported
+        .iter()
+        .map(|(h, _)| h.id())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !plugin.lsp_servers.is_empty() || plugin.is_lsp_plugin {
+        format!("LSP plugin (Claude-only; not supported by {targets_list})")
+    } else if plugin.hooks_file.is_some() {
+        format!("Hooks/UI-only plugin (harness-specific; not portable to {targets_list})")
+    } else if !plugin.opencode_plugin_files.is_empty() {
+        format!("OpenCode JS/TS plugin (not supported by {targets_list})")
+    } else if !plugin.pi_extension_files.is_empty() {
+        format!("Pi extension plugin (not supported by {targets_list})")
+    } else {
+        format!("No portable skills/agents/MCP/rules for {targets_list}")
+    }
+}
+
+/// Summarize an on-disk plugin directory for duplicate review previews.
+pub fn summarize_plugin_dir(dir: &Path) -> String {
+    let manifest_obj = [
+        dir.join("plugin.json"),
+        dir.join(".claude-plugin").join("plugin.json"),
+        dir.join(".codex-plugin").join("plugin.json"),
+        dir.join("package.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .and_then(|p| read_json_object_or_empty(&p).ok());
+
+    let (_name, version, _desc, _auth, _hp, _repo, _lic, _kw) =
+        extract_manifest_metadata(manifest_obj.as_ref(), "plugin", "1.0.0");
+    match load_plugin_contents_from_dir(dir, manifest_obj.as_ref(), false) {
+        Ok(c) => format!(
+            "v{version}, {} skill(s), {} agent(s), {} MCP",
+            c.skills.len(),
+            c.agents.len(),
+            c.mcp_servers.len()
+        ),
+        Err(_) => format!("v{version} (existing plugin directory)"),
+    }
+}
+
+/// Inspect a target directory-based plugin location (plus optional cross-marketplace/version conflict).
+/// Returns `Some((target_path, matches_desired, target_summary))` when an existing plugin is found.
+pub fn inspect_dir_plugin_target<StageFn>(
+    plugin: &CanonicalPlugin,
+    primary_dir: &Path,
+    cross_source_conflict: Option<(PathBuf, String)>,
+    mut stage_fn: StageFn,
+) -> Result<Option<(PathBuf, bool, String)>, SyncError>
+where
+    StageFn: FnMut(&CanonicalPlugin, &Path) -> Result<Vec<String>, SyncError>,
+{
+    if primary_dir.exists() {
+        let stage_tmp = tempfile::TempDir::new().map_err(|e| SyncError::io("<tempdir>", e))?;
+        let _ = stage_fn(plugin, stage_tmp.path())?;
+        let desired_hash = hash_directory_with_override(stage_tmp.path(), None)?;
+        let existing_hash = hash_directory_with_override(primary_dir, None)?;
+        let summary = summarize_plugin_dir(primary_dir);
+        return Ok(Some((
+            primary_dir.to_path_buf(),
+            existing_hash == desired_hash,
+            summary,
+        )));
+    }
+    if let Some((alt_path, alt_summary)) = cross_source_conflict {
+        return Ok(Some((alt_path, false, alt_summary)));
+    }
+    Ok(None)
 }
 
 fn collect_js_ts_files(dir: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
@@ -314,7 +540,7 @@ fn discover_nested_or_standard_skills(
 ) -> Result<(), SyncError> {
     discover_standard_skill_dirs(skills_root, &[], out, warnings)?;
 
-    // Also handle 2-level nested skill categories (e.g. `skills/engineering/unit-testing/SKILL.md`)
+    // Also handle 2-level nested skill categories (e.g. `skills/engineering/tdd/SKILL.md`)
     let Ok(rd) = fs::read_dir(skills_root) else {
         return Ok(());
     };
@@ -981,6 +1207,8 @@ pub fn stage_opencode_plugin(
 #[allow(clippy::too_many_arguments)]
 pub fn apply_dir_plugins_sync<TargetFn, StageFn, RegisterFn, PruneFn>(
     plugins: &BTreeMap<String, CanonicalPlugin>,
+    target_harness: Harness,
+    existing_target_names: &BTreeSet<String>,
     manifest: &mut SyncManifest,
     opts: &AdapterWriteOptions,
     mut target_dir_fn: TargetFn,
@@ -998,6 +1226,17 @@ where
     let mut active_names = HashSet::new();
 
     for (name, plugin) in plugins {
+        if let PluginCompatibility::Incompatible { reason } =
+            check_plugin_compatibility(plugin, target_harness)
+        {
+            report.items.push(ItemOutcome {
+                name: name.clone(),
+                action: ItemAction::SkippedUnsupported,
+                detail: Some(reason),
+            });
+            continue;
+        }
+
         active_names.insert(name.clone());
         let stage_tmp = tempfile::TempDir::new().map_err(|e| SyncError::io("<tempdir>", e))?;
         let stage_warnings = stage_fn(plugin, stage_tmp.path())?;
@@ -1007,6 +1246,9 @@ where
         let (target_dir, registry_key) = target_dir_fn(plugin);
         let is_managed = manifest.plugins.contains_key(name);
         let target_exists = !opts.assume_empty_target && target_dir.exists();
+        let confirmed = opts.confirmed_overwrites.plugins.contains(name);
+        let existing_elsewhere =
+            !target_exists && !opts.assume_empty_target && existing_target_names.contains(name);
 
         let summary_detail = format!(
             "v{}, {} skill(s), {} agent(s), {} MCP",
@@ -1015,6 +1257,19 @@ where
             plugin.agents.len(),
             plugin.mcp_servers.len()
         );
+
+        if existing_elsewhere && !opts.can_overwrite(is_managed, confirmed) {
+            let msg = format!(
+                "Plugin '{name}' already exists in target harness and was not confirmed for overwrite; confirm overwrite or pass --force"
+            );
+            report.warnings.push(msg.clone());
+            report.items.push(ItemOutcome {
+                name: name.clone(),
+                action: ItemAction::SkippedConflict,
+                detail: Some(msg),
+            });
+            continue;
+        }
 
         if !target_exists {
             if !opts.dry_run {
@@ -1039,8 +1294,22 @@ where
             }
             report.items.push(ItemOutcome {
                 name: name.clone(),
-                action: ItemAction::Created,
-                detail: Some(summary_detail),
+                action: if existing_elsewhere {
+                    ItemAction::Updated
+                } else {
+                    ItemAction::Created
+                },
+                detail: if existing_elsewhere && !is_managed && opts.force {
+                    Some(format!(
+                        "adopted existing plugin via --force ({summary_detail})"
+                    ))
+                } else if existing_elsewhere && confirmed {
+                    Some(format!(
+                        "overwrote existing plugin (user confirmed: {summary_detail})"
+                    ))
+                } else {
+                    Some(summary_detail)
+                },
             });
         } else {
             let existing_hash = hash_directory_with_override(&target_dir, None)?;
@@ -1062,7 +1331,7 @@ where
                     action: ItemAction::Unchanged,
                     detail: None,
                 });
-            } else if is_managed || opts.force {
+            } else if opts.can_overwrite(is_managed, confirmed) {
                 if !opts.dry_run {
                     fs::remove_dir_all(&target_dir).map_err(|e| SyncError::io(&target_dir, e))?;
                     let mut copy_warns = Vec::new();
@@ -1091,13 +1360,18 @@ where
                         Some(format!(
                             "adopted existing plugin via --force ({summary_detail})"
                         ))
+                    } else if confirmed && (!is_managed || opts.require_explicit_overwrite_confirm)
+                    {
+                        Some(format!(
+                            "overwrote existing plugin (user confirmed: {summary_detail})"
+                        ))
                     } else {
                         Some(summary_detail)
                     },
                 });
             } else {
                 let msg = format!(
-                    "Plugin '{name}' already exists at {} and is not managed by harness-sync; pass --force to overwrite",
+                    "Plugin '{name}' already exists at {} and was not confirmed for overwrite; confirm overwrite or pass --force",
                     target_dir.display()
                 );
                 report.warnings.push(msg.clone());
@@ -1148,7 +1422,7 @@ mod tests {
         fs::create_dir_all(root.join("skills/engineering/unit-testing")).unwrap();
         fs::write(
             root.join("skills/engineering/unit-testing/SKILL.md"),
-            "---\nname: tdd\ndescription: Test-driven dev\n---\nWrite tests first.\n",
+            "---\nname: unit-testing\ndescription: Test-driven dev\n---\nWrite tests first.\n",
         )
         .unwrap();
 

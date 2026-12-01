@@ -9,7 +9,9 @@ use crate::model::{Harness, OpenCodeSchema};
 use crate::output::format_sync_report;
 use crate::paths::PathOverrides;
 use crate::sync::{
-    discover_source_inventory, preview_clean_plans, run_sync_with_confirm, DiscoveredSourceItem,
+    discover_source_inventory, preview_clean_plans, preview_duplicate_items,
+    record_confirmed_overwrite, run_sync_with_callbacks, DiscoveredSourceItem, DuplicateItem,
+    ScopeOverwriteMap,
 };
 use crate::versions::{probe_harness_version, VersionCheckResult};
 
@@ -20,6 +22,7 @@ pub enum Screen {
     Options,
     Review,
     CleanConfirm,
+    DuplicateConfirm,
     Result,
 }
 
@@ -30,7 +33,7 @@ impl Screen {
             Screen::Items => Some(1),
             Screen::Options => Some(2),
             Screen::Review => Some(3),
-            Screen::CleanConfirm | Screen::Result => None,
+            Screen::CleanConfirm | Screen::DuplicateConfirm | Screen::Result => None,
         }
     }
 }
@@ -48,14 +51,16 @@ pub enum ItemTab {
     Agents,
     Mcp,
     Plugins,
+    Instructions,
 }
 
 impl ItemTab {
-    pub const ALL: [ItemTab; 4] = [
+    pub const ALL: [ItemTab; 5] = [
         ItemTab::Skills,
         ItemTab::Agents,
         ItemTab::Mcp,
         ItemTab::Plugins,
+        ItemTab::Instructions,
     ];
 
     pub fn label(self) -> &'static str {
@@ -64,6 +69,7 @@ impl ItemTab {
             ItemTab::Agents => "Agents",
             ItemTab::Mcp => "MCP Servers",
             ItemTab::Plugins => "Plugins",
+            ItemTab::Instructions => "Instructions",
         }
     }
 
@@ -72,16 +78,18 @@ impl ItemTab {
             ItemTab::Skills => ItemTab::Agents,
             ItemTab::Agents => ItemTab::Mcp,
             ItemTab::Mcp => ItemTab::Plugins,
-            ItemTab::Plugins => ItemTab::Skills,
+            ItemTab::Plugins => ItemTab::Instructions,
+            ItemTab::Instructions => ItemTab::Skills,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            ItemTab::Skills => ItemTab::Plugins,
+            ItemTab::Skills => ItemTab::Instructions,
             ItemTab::Agents => ItemTab::Skills,
             ItemTab::Mcp => ItemTab::Agents,
             ItemTab::Plugins => ItemTab::Mcp,
+            ItemTab::Instructions => ItemTab::Plugins,
         }
     }
 }
@@ -93,6 +101,16 @@ pub struct CheckItem {
     pub name: String,
     pub detail: String,
     pub checked: bool,
+    pub selectable: bool,
+    pub unsupported_reason: Option<String>,
+    pub duplicate_badge: Option<String>,
+    pub has_conflict: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DuplicateConfirmEntry {
+    pub item: DuplicateItem,
+    pub approve_overwrite: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -126,9 +144,12 @@ pub struct App {
     pub agents: Vec<CheckItem>,
     pub mcp: Vec<CheckItem>,
     pub plugins: Vec<CheckItem>,
+    pub instructions: Vec<CheckItem>,
     pub inventory_root: PathBuf,
     pub inventory_warnings: Vec<String>,
     pub home_local_mcp_hint: Option<String>,
+    pub incompatible_plugins_count: usize,
+    pub duplicate_conflict_count: usize,
     pub inventory_error: Option<String>,
     pub inventory_dirty: bool,
     initial_categories: BTreeSet<Category>,
@@ -158,6 +179,8 @@ pub struct App {
     pub clean_plans: Vec<HarnessCleanPlan>,
     pub clean_plan_index: usize,
     pub clean_decisions: BTreeMap<Harness, bool>,
+    pub duplicate_entries: Vec<DuplicateConfirmEntry>,
+    pub duplicate_cursor: usize,
 
     pub result_text: String,
     pub result_title: String,
@@ -234,9 +257,12 @@ impl App {
             agents: Vec::new(),
             mcp: Vec::new(),
             plugins: Vec::new(),
+            instructions: Vec::new(),
             inventory_root: PathBuf::new(),
             inventory_warnings: Vec::new(),
             home_local_mcp_hint: None,
+            incompatible_plugins_count: 0,
+            duplicate_conflict_count: 0,
             inventory_error: None,
             inventory_dirty: true,
             initial_categories,
@@ -264,6 +290,8 @@ impl App {
             clean_plans: Vec::new(),
             clean_plan_index: 0,
             clean_decisions: BTreeMap::new(),
+            duplicate_entries: Vec::new(),
+            duplicate_cursor: 0,
             result_text: String::new(),
             result_title: String::new(),
             result_is_error: false,
@@ -293,6 +321,7 @@ impl App {
             ItemTab::Agents => &self.agents,
             ItemTab::Mcp => &self.mcp,
             ItemTab::Plugins => &self.plugins,
+            ItemTab::Instructions => &self.instructions,
         }
     }
 
@@ -302,12 +331,13 @@ impl App {
             ItemTab::Agents => &mut self.agents,
             ItemTab::Mcp => &mut self.mcp,
             ItemTab::Plugins => &mut self.plugins,
+            ItemTab::Instructions => &mut self.instructions,
         }
     }
 
     pub fn checked_counts(&self, tab: ItemTab) -> (usize, usize) {
         let items = self.items_for_tab(tab);
-        let ticked = items.iter().filter(|i| i.checked).count();
+        let ticked = items.iter().filter(|i| i.checked && i.selectable).count();
         (ticked, items.len())
     }
 
@@ -436,6 +466,8 @@ impl App {
                 self.inventory_root = inv.source_root;
                 self.inventory_warnings = inv.warnings;
                 self.home_local_mcp_hint = inv.home_local_mcp_hint;
+                self.incompatible_plugins_count = inv.incompatible_plugins_count;
+                self.duplicate_conflict_count = inv.duplicate_conflict_count;
                 self.inventory_error = None;
 
                 let default_skills =
@@ -445,11 +477,15 @@ impl App {
                 let default_mcp = !first_load || self.initial_categories.contains(&Category::Mcp);
                 let default_plugins =
                     !first_load || self.initial_categories.contains(&Category::Plugins);
+                let default_instructions =
+                    !first_load || self.initial_categories.contains(&Category::Instructions);
 
                 self.skills = merge_check_items(&self.skills, inv.skills, default_skills);
                 self.agents = merge_check_items(&self.agents, inv.agents, default_agents);
                 self.mcp = merge_check_items(&self.mcp, inv.mcp, default_mcp);
                 self.plugins = merge_check_items(&self.plugins, inv.plugins, default_plugins);
+                self.instructions =
+                    merge_check_items(&self.instructions, inv.instructions, default_instructions);
                 self.has_loaded_once = true;
                 self.inventory_dirty = false;
                 self.clamp_item_cursor();
@@ -460,6 +496,9 @@ impl App {
                 self.agents.clear();
                 self.mcp.clear();
                 self.plugins.clear();
+                self.instructions.clear();
+                self.incompatible_plugins_count = 0;
+                self.duplicate_conflict_count = 0;
                 self.inventory_dirty = false;
                 self.item_cursor = 0;
             }
@@ -492,7 +531,7 @@ impl App {
         let selected_set = |items: &[CheckItem]| -> BTreeSet<String> {
             items
                 .iter()
-                .filter(|i| i.checked)
+                .filter(|i| i.checked && i.selectable)
                 .map(|i| i.name.clone())
                 .collect()
         };
@@ -502,6 +541,7 @@ impl App {
             Category::Agents,
             Category::Mcp,
             Category::Plugins,
+            Category::Instructions,
         ];
 
         SyncOptions {
@@ -515,6 +555,7 @@ impl App {
                 agents: Some(selected_set(&self.agents)),
                 mcp: Some(selected_set(&self.mcp)),
                 plugins: Some(selected_set(&self.plugins)),
+                instructions: Some(selected_set(&self.instructions)),
             },
             opencode_schema: self.opencode_schema,
             skip_version_check: self.skip_version_check,
@@ -569,7 +610,9 @@ impl App {
         }
 
         // Global quit (on non-confirm screens)
-        if key.code == KeyCode::Char('q') && self.screen != Screen::CleanConfirm {
+        if key.code == KeyCode::Char('q')
+            && !matches!(self.screen, Screen::CleanConfirm | Screen::DuplicateConfirm)
+        {
             self.should_quit = true;
             return;
         }
@@ -609,6 +652,7 @@ impl App {
             Screen::Options => self.handle_options_key(key),
             Screen::Review => self.handle_review_key(key),
             Screen::CleanConfirm => self.handle_clean_confirm_key(key),
+            Screen::DuplicateConfirm => self.handle_duplicate_confirm_key(key),
             Screen::Result => self.handle_result_key(key),
         }
     }
@@ -626,6 +670,9 @@ impl App {
             KeyCode::Enter => {
                 self.editing_project_dir = false;
                 self.inventory_dirty = true;
+                if self.scope != Scope::Global {
+                    self.reload_inventory();
+                }
                 self.status_message = Some(format!("Workspace path: {}", self.project_dir_input));
             }
             KeyCode::Esc => {
@@ -721,6 +768,7 @@ impl App {
                         self.agents.clear();
                         self.mcp.clear();
                         self.plugins.clear();
+                        self.instructions.clear();
                         self.has_loaded_once = false;
                         self.inventory_dirty = true;
                         self.reload_inventory();
@@ -732,6 +780,8 @@ impl App {
                         if !self.targets.remove(&h) {
                             self.targets.insert(h);
                         }
+                        self.inventory_dirty = true;
+                        self.reload_inventory();
                     }
                 }
                 HarnessFocus::Scope => {
@@ -747,9 +797,13 @@ impl App {
                 for h in self.candidate_targets() {
                     self.targets.insert(h);
                 }
+                self.inventory_dirty = true;
+                self.reload_inventory();
             }
             KeyCode::Char('x') if self.harness_focus == HarnessFocus::Targets => {
                 self.targets.clear();
+                self.inventory_dirty = true;
+                self.reload_inventory();
             }
             KeyCode::Char('e') if self.harness_focus == HarnessFocus::Scope => {
                 self.editing_project_dir = true;
@@ -786,8 +840,20 @@ impl App {
                 let vis = self.visible_item_indices();
                 if let Some(&real_idx) = vis.get(self.item_cursor) {
                     let tab = self.item_tab;
+                    let mut blocked_msg = None;
                     if let Some(item) = self.items_for_tab_mut(tab).get_mut(real_idx) {
-                        item.checked = !item.checked;
+                        if !item.selectable {
+                            let reason = item.unsupported_reason.clone().unwrap_or_else(|| {
+                                "incompatible with selected target harness(es)".to_string()
+                            });
+                            blocked_msg =
+                                Some(format!("Ignored (cannot tick '{}'): {reason}", item.name));
+                        } else {
+                            item.checked = !item.checked;
+                        }
+                    }
+                    if let Some(msg) = blocked_msg {
+                        self.status_message = Some(msg);
                     }
                 }
             }
@@ -797,7 +863,9 @@ impl App {
                 let items = self.items_for_tab_mut(tab);
                 for idx in vis {
                     if let Some(it) = items.get_mut(idx) {
-                        it.checked = true;
+                        if it.selectable {
+                            it.checked = true;
+                        }
                     }
                 }
             }
@@ -814,10 +882,13 @@ impl App {
             KeyCode::Char('A') => {
                 for tab in ItemTab::ALL {
                     for it in self.items_for_tab_mut(tab) {
-                        it.checked = true;
+                        if it.selectable {
+                            it.checked = true;
+                        }
                     }
                 }
-                self.status_message = Some("Selected all items across all categories".to_string());
+                self.status_message =
+                    Some("Selected all compatible items across all categories".to_string());
             }
             KeyCode::Char('/') => {
                 self.searching = true;
@@ -978,7 +1049,33 @@ impl App {
             return;
         }
 
-        self.execute_sync_now(&sync_opts, BTreeMap::new());
+        if !sync_opts.dry_run && !sync_opts.force {
+            match preview_duplicate_items(&sync_opts, &self.overrides, true) {
+                Ok(dups) if !dups.is_empty() => {
+                    self.duplicate_entries = dups
+                        .into_iter()
+                        .map(|item| DuplicateConfirmEntry {
+                            item,
+                            approve_overwrite: false,
+                        })
+                        .collect();
+                    self.duplicate_cursor = 0;
+                    self.screen = Screen::DuplicateConfirm;
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.result_title = "SYNC FAILED (DUPLICATE CHECK)".to_string();
+                    self.result_text = format!("error: {e}");
+                    self.result_is_error = true;
+                    self.result_scroll = 0;
+                    self.screen = Screen::Result;
+                    return;
+                }
+            }
+        }
+
+        self.execute_sync_now(&sync_opts, BTreeMap::new(), ScopeOverwriteMap::new(), true);
     }
 
     fn handle_clean_confirm_key(&mut self, key: KeyEvent) {
@@ -1010,14 +1107,71 @@ impl App {
             let decisions = std::mem::take(&mut self.clean_decisions);
             self.clean_plans.clear();
             self.clean_plan_index = 0;
-            self.execute_sync_now(&sync_opts, decisions);
+            self.execute_sync_now(&sync_opts, decisions, ScopeOverwriteMap::new(), false);
         }
     }
 
-    fn execute_sync_now(&mut self, sync_opts: &SyncOptions, decisions: BTreeMap<Harness, bool>) {
-        match run_sync_with_confirm(sync_opts, &self.overrides, |plan| {
-            Ok(*decisions.get(&plan.harness).unwrap_or(&false))
-        }) {
+    fn handle_duplicate_confirm_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.duplicate_cursor = self.duplicate_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.duplicate_cursor + 1 < self.duplicate_entries.len() {
+                    self.duplicate_cursor += 1;
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(entry) = self.duplicate_entries.get_mut(self.duplicate_cursor) {
+                    entry.approve_overwrite = !entry.approve_overwrite;
+                }
+            }
+            KeyCode::Char('a') => {
+                for entry in &mut self.duplicate_entries {
+                    entry.approve_overwrite = true;
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('n') => {
+                for entry in &mut self.duplicate_entries {
+                    entry.approve_overwrite = false;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                let mut overwrites = ScopeOverwriteMap::new();
+                for entry in &self.duplicate_entries {
+                    if entry.approve_overwrite {
+                        record_confirmed_overwrite(&mut overwrites, &entry.item);
+                    }
+                }
+                self.duplicate_entries.clear();
+                self.duplicate_cursor = 0;
+                let sync_opts = self.build_sync_options(false);
+                self.execute_sync_now(&sync_opts, BTreeMap::new(), overwrites, true);
+            }
+            KeyCode::Esc => {
+                self.duplicate_entries.clear();
+                self.duplicate_cursor = 0;
+                self.screen = Screen::Review;
+                self.status_message = Some("Duplicate overwrite review cancelled".to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_sync_now(
+        &mut self,
+        sync_opts: &SyncOptions,
+        decisions: BTreeMap<Harness, bool>,
+        overwrites: ScopeOverwriteMap,
+        require_explicit_overwrite_confirm: bool,
+    ) {
+        match run_sync_with_callbacks(
+            sync_opts,
+            &self.overrides,
+            require_explicit_overwrite_confirm,
+            |plan| Ok(*decisions.get(&plan.harness).unwrap_or(&false)),
+            |_dup_plan| Ok(overwrites.clone()),
+        ) {
             Ok(report) => {
                 self.result_title = if report.dry_run {
                     "DRY RUN PREVIEW COMPLETE".to_string()
@@ -1028,6 +1182,7 @@ impl App {
                 self.result_is_error = false;
                 self.result_scroll = 0;
                 self.screen = Screen::Result;
+                self.inventory_dirty = true;
             }
             Err(e) => {
                 self.result_title = "SYNC ERROR".to_string();
@@ -1077,21 +1232,29 @@ fn merge_check_items(
     discovered: Vec<DiscoveredSourceItem>,
     default_checked: bool,
 ) -> Vec<CheckItem> {
-    let prev_map: BTreeMap<&str, bool> = previous
+    let prev_map: BTreeMap<&str, (bool, bool)> = previous
         .iter()
-        .map(|i| (i.name.as_str(), i.checked))
+        .map(|i| (i.name.as_str(), (i.checked, i.selectable)))
         .collect();
     discovered
         .into_iter()
         .map(|d| {
-            let checked = prev_map
-                .get(d.name.as_str())
-                .copied()
-                .unwrap_or(default_checked);
+            let checked = if !d.selectable {
+                false
+            } else {
+                match prev_map.get(d.name.as_str()) {
+                    Some(&(prev_checked, true)) => prev_checked,
+                    _ => default_checked,
+                }
+            };
             CheckItem {
                 name: d.name,
                 detail: d.detail,
                 checked,
+                selectable: d.selectable,
+                unsupported_reason: d.unsupported_reason,
+                duplicate_badge: d.duplicate_badge,
+                has_conflict: d.has_conflict,
             }
         })
         .collect()

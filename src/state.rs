@@ -31,6 +31,8 @@ pub struct SyncManifest {
     pub mcp_servers: BTreeMap<String, ManagedMcp>,
     #[serde(default)]
     pub plugins: BTreeMap<String, ManagedPlugin>,
+    #[serde(default)]
+    pub instructions: BTreeMap<String, ManagedInstruction>,
 }
 
 fn default_target_harness() -> Harness {
@@ -50,6 +52,11 @@ pub struct ManagedAgent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManagedMcp {
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedInstruction {
     pub hash: String,
 }
 
@@ -74,6 +81,7 @@ impl SyncManifest {
             agents: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             plugins: BTreeMap::new(),
+            instructions: BTreeMap::new(),
         }
     }
 

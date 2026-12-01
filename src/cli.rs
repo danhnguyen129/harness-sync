@@ -14,11 +14,11 @@ use crate::model::{Harness, OpenCodeSchema};
 #[command(
     name = "harness-sync",
     version,
-    about = "Sync skills, agents, MCP configs, and installed plugins across Claude Code, Antigravity, Codex, Pi, and OpenCode",
-    long_about = "harness-sync syncs skills, custom subagents, MCP server configurations, and \
-                  installed plugins between coding-agent harnesses (claude, agy, codex, pi, opencode) \
-                  across Global, Project (Workspace), and Local scopes, verifying official-docs \
-                  minimum harness versions.\n\n\
+    about = "Sync skills, agents, MCP configs, installed plugins, and instruction files across Claude Code, Antigravity, Codex, Pi, and OpenCode",
+    long_about = "harness-sync syncs skills, custom subagents, MCP server configurations, \
+                  installed plugins, and instruction files (CLAUDE.md / AGENTS.md) between coding-agent \
+                  harnesses (claude, agy, codex, pi, opencode) across Global, Project (Workspace), and \
+                  Local scopes, verifying official-docs minimum harness versions.\n\n\
                   Default behavior (no subcommand): syncs --from claude --to agy in Global scope."
 )]
 pub struct Cli {
@@ -88,7 +88,7 @@ pub struct CommonArgs {
     #[arg(short = 'p', long = "project", value_name = "DIR", num_args = 0..=1, default_missing_value = ".")]
     pub project: Option<PathBuf>,
 
-    /// Comma-separated subset of categories to process: skills, agents, mcp, plugins.
+    /// Comma-separated subset of categories to process: skills, agents, mcp, plugins, instructions.
     #[arg(long, value_enum, value_delimiter = ',')]
     pub only: Option<Vec<Category>>,
 
@@ -245,6 +245,8 @@ pub enum Category {
     Agents,
     Mcp,
     Plugins,
+    #[value(alias = "rules", alias = "agents-md", alias = "claude-md")]
+    Instructions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum, Serialize, Deserialize, Default)]
@@ -265,6 +267,7 @@ pub struct SelectedItems {
     pub agents: Option<BTreeSet<String>>,
     pub mcp: Option<BTreeSet<String>>,
     pub plugins: Option<BTreeSet<String>>,
+    pub instructions: Option<BTreeSet<String>>,
 }
 
 /// Resolved, ready-to-execute options for a sync / status / doctor / versions run.
@@ -401,6 +404,7 @@ impl CommonArgs {
                 Category::Agents,
                 Category::Mcp,
                 Category::Plugins,
+                Category::Instructions,
             ],
         }
     }
@@ -570,9 +574,18 @@ mod tests {
                 Category::Skills,
                 Category::Agents,
                 Category::Mcp,
-                Category::Plugins
+                Category::Plugins,
+                Category::Instructions,
             ]
         );
+
+        for alias in ["instructions", "rules", "agents-md", "claude-md"] {
+            let parsed = Cli::try_parse_from(["harness-sync", "--only", alias]).unwrap();
+            assert_eq!(
+                parsed.common.resolved_categories(),
+                vec![Category::Instructions]
+            );
+        }
     }
 
     #[test]
