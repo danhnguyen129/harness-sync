@@ -149,51 +149,34 @@ jobs:
       - name: Run full unit & E2E tests
         run: cargo test --locked --all-targets
 
-  bump-and-tag:
-    name: Bump Version & Push Tag
+  tag-release:
+    name: Create & Push Release Tag
     needs:
       - detect
       - verify
     if: needs.detect.outputs.should_release == 'true' && needs.detect.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout main branch
+      - name: Checkout verified commit
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
           fetch-depth: 0
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Apply version bump and verify lockfile
-        env:
-          NEXT_VERSION: ${{ needs.detect.outputs.next_version }}
-        run: |
-          python3 scripts/version_bump.py apply --version "$NEXT_VERSION"
-          cargo metadata --locked --format-version 1 > /dev/null
-          cargo test --locked --lib
-
-      - name: Commit version bump, tag release, and push
+      - name: Create & push annotated release tag
         env:
           TAG: ${{ needs.detect.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
-          git commit -m "chore(release): ${TAG}"
           git tag -a "${TAG}" -m "Release ${TAG}"
-          git push origin HEAD:main
           git push origin "refs/tags/${TAG}"
 
   build-artifacts:
     name: Build Release Binary (${{ matrix.target }})
     needs:
       - detect
-      - bump-and-tag
+      - tag-release
     if: needs.detect.outputs.should_release == 'true' && needs.detect.outputs.dry_run != 'true'
     strategy:
       fail-fast: false
@@ -226,6 +209,8 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
+        env:
+          HARNESS_SYNC_RELEASE_VERSION: ${{ needs.detect.outputs.next_version }}
         run: cargo build --release --locked --target ${{ matrix.target }} --bin harness-sync
 
       - name: Verify built binary & package archive
@@ -263,7 +248,7 @@ jobs:
     name: Publish GitHub Release
     needs:
       - detect
-      - bump-and-tag
+      - tag-release
       - build-artifacts
     if: needs.detect.outputs.should_release == 'true' && needs.detect.outputs.dry_run != 'true'
     runs-on: ubuntu-latest

@@ -3,6 +3,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    if clean.is_empty() || clean.contains('-') || clean.contains('+') {
+        return None;
+    }
+    let mut parts = clean.split('.');
+    let (Some(maj), Some(min), Some(pat), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    Some((maj.parse().ok()?, min.parse().ok()?, pat.parse().ok()?))
+}
+
+fn format_semver((maj, min, pat): (u64, u64, u64)) -> String {
+    format!("{maj}.{min}.{pat}")
+}
+
 fn git_stdout(manifest_dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .args(args)
@@ -37,10 +55,26 @@ fn emit_git_rerun_if_exists(manifest_dir: &Path, git_rel_path: &str) -> Option<P
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=HARNESS_SYNC_RELEASE_VERSION");
+
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+
+    let effective_version = env::var("HARNESS_SYNC_RELEASE_VERSION")
+        .ok()
+        .and_then(|v| parse_semver_tuple(&v))
+        .map(format_semver)
+        .or_else(|| {
+            let pkg_tuple = parse_semver_tuple(&pkg_version)?;
+            let best_tag = git_stdout(&manifest_dir, &["tag", "--points-at", "HEAD"])?
+                .lines()
+                .filter_map(parse_semver_tuple)
+                .max()?;
+            (best_tag > pkg_tuple).then(|| format_semver(best_tag))
+        })
+        .unwrap_or_else(|| pkg_version.clone());
 
     let sha = git_stdout(&manifest_dir, &["rev-parse", "HEAD"])
         .filter(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()))
@@ -54,13 +88,14 @@ fn main() {
     };
 
     let version_string = if short_sha.is_empty() {
-        pkg_version
+        effective_version.clone()
     } else {
-        format!("{pkg_version} ({short_sha})")
+        format!("{effective_version} ({short_sha})")
     };
 
     println!("cargo:rustc-env=HARNESS_SYNC_GIT_SHA={sha}");
     println!("cargo:rustc-env=HARNESS_SYNC_GIT_SHORT_SHA={short_sha}");
+    println!("cargo:rustc-env=HARNESS_SYNC_EFFECTIVE_VERSION={effective_version}");
     println!("cargo:rustc-env=HARNESS_SYNC_VERSION_STRING={version_string}");
 
     if let Some(head_path) = emit_git_rerun_if_exists(&manifest_dir, "HEAD") {
