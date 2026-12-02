@@ -41,6 +41,7 @@ jobs:
   detect:
     name: Detect Release / Hotfix Bump
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       should_release: ${{ steps.calc.outputs.should_release }}
       bump_type: ${{ steps.calc.outputs.bump_type }}
@@ -115,28 +116,26 @@ jobs:
             echo "- **Reason**: ${{ steps.calc.outputs.reason }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  verify:
-    name: Verify Release (${{ matrix.os }})
+  build-and-test-linux:
+    name: Test & Build Linux (x86_64)
     needs: detect
     if: needs.detect.outputs.should_release == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Checkout repository
+      - name: Checkout verified commit
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain & Linux target
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: x86_64-unknown-linux-gnu
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
 
       - name: Check formatting & Clippy
         run: |
@@ -146,21 +145,128 @@ jobs:
       - name: Verify version bump script
         run: python3 scripts/version_bump.py --self-test
 
-      - name: Run full unit & E2E tests
+      - name: Run full unit & E2E tests (Linux)
         run: cargo test --locked --all-targets
 
-  tag-release:
-    name: Create & Push Release Tag
+      - name: Build & package Linux release binary
+        if: needs.detect.outputs.dry_run != 'true'
+        env:
+          TARGET: x86_64-unknown-linux-gnu
+          TAG: ${{ needs.detect.outputs.tag }}
+          NEXT_VERSION: ${{ needs.detect.outputs.next_version }}
+          HARNESS_SYNC_RELEASE_VERSION: ${{ needs.detect.outputs.next_version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET" --bin harness-sync
+          BIN_PATH="target/${TARGET}/release/harness-sync"
+          test -f "$BIN_PATH"
+          VER_OUT="$("$BIN_PATH" --version)"
+          echo "Verified Linux version: $VER_OUT"
+          grep -F "$NEXT_VERSION" <<< "$VER_OUT"
+
+          STAGE_DIR="dist/stage-${TARGET}"
+          ARCHIVE_NAME="harness-sync-${TAG}-${TARGET}.tar.gz"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          cp "$BIN_PATH" "$STAGE_DIR/harness-sync"
+          cp README.md LICENSE "$STAGE_DIR/"
+          tar -C "$STAGE_DIR" -czf "dist/${ARCHIVE_NAME}" harness-sync README.md LICENSE
+
+      - name: Upload Linux release tarball
+        if: needs.detect.outputs.dry_run != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-x86_64-unknown-linux-gnu
+          path: dist/harness-sync-${{ needs.detect.outputs.tag }}-x86_64-unknown-linux-gnu.tar.gz
+          if-no-files-found: error
+
+  build-and-test-macos:
+    name: Test & Build macOS (arm64 + x86_64)
+    needs: detect
+    if: needs.detect.outputs.should_release == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & macOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Run full unit & E2E tests (macOS)
+        run: cargo test --locked --all-targets
+
+      - name: Build & package macOS arm64 + x86_64 binaries
+        if: needs.detect.outputs.dry_run != 'true'
+        env:
+          TAG: ${{ needs.detect.outputs.tag }}
+          NEXT_VERSION: ${{ needs.detect.outputs.next_version }}
+          HARNESS_SYNC_RELEASE_VERSION: ${{ needs.detect.outputs.next_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # 1. Native Apple Silicon (aarch64-apple-darwin)
+          TARGET_ARM="aarch64-apple-darwin"
+          cargo build --release --locked --target "$TARGET_ARM" --bin harness-sync
+          BIN_ARM="target/${TARGET_ARM}/release/harness-sync"
+          test -f "$BIN_ARM"
+          VER_OUT="$("$BIN_ARM" --version)"
+          echo "Verified macOS arm64 version: $VER_OUT"
+          grep -F "$NEXT_VERSION" <<< "$VER_OUT"
+
+          STAGE_ARM="dist/stage-${TARGET_ARM}"
+          rm -rf "$STAGE_ARM"
+          mkdir -p "$STAGE_ARM"
+          cp "$BIN_ARM" "$STAGE_ARM/harness-sync"
+          cp README.md LICENSE "$STAGE_ARM/"
+          tar -C "$STAGE_ARM" -czf "dist/harness-sync-${TAG}-${TARGET_ARM}.tar.gz" harness-sync README.md LICENSE
+
+          # 2. Intel macOS (x86_64-apple-darwin)
+          TARGET_X64="x86_64-apple-darwin"
+          cargo build --release --locked --target "$TARGET_X64" --bin harness-sync
+          BIN_X64="target/${TARGET_X64}/release/harness-sync"
+          test -f "$BIN_X64"
+          FILE_OUT="$(file "$BIN_X64")"
+          echo "Verified macOS x86_64 binary: $FILE_OUT"
+          grep -F "x86_64" <<< "$FILE_OUT"
+
+          STAGE_X64="dist/stage-${TARGET_X64}"
+          rm -rf "$STAGE_X64"
+          mkdir -p "$STAGE_X64"
+          cp "$BIN_X64" "$STAGE_X64/harness-sync"
+          cp README.md LICENSE "$STAGE_X64/"
+          tar -C "$STAGE_X64" -czf "dist/harness-sync-${TAG}-${TARGET_X64}.tar.gz" harness-sync README.md LICENSE
+
+      - name: Upload macOS release tarballs
+        if: needs.detect.outputs.dry_run != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Tag & Publish GitHub Release
     needs:
       - detect
-      - verify
+      - build-and-test-linux
+      - build-and-test-macos
     if: needs.detect.outputs.should_release == 'true' && needs.detect.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout verified commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Create & push annotated release tag
@@ -172,87 +278,6 @@ jobs:
           git tag -a "${TAG}" -m "Release ${TAG}"
           git push origin "refs/tags/${TAG}"
 
-  build-artifacts:
-    name: Build Release Binary (${{ matrix.target }})
-    needs:
-      - detect
-      - tag-release
-    if: needs.detect.outputs.should_release == 'true' && needs.detect.outputs.dry_run != 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            native_test: true
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            native_test: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            native_test: false
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout release tag
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.detect.outputs.tag }}
-
-      - name: Install Rust target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Cargo build
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-
-      - name: Build release binary
-        env:
-          HARNESS_SYNC_RELEASE_VERSION: ${{ needs.detect.outputs.next_version }}
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin harness-sync
-
-      - name: Verify built binary & package archive
-        env:
-          TARGET: ${{ matrix.target }}
-          TAG: ${{ needs.detect.outputs.tag }}
-          NEXT_VERSION: ${{ needs.detect.outputs.next_version }}
-          NATIVE_TEST: ${{ matrix.native_test }}
-        run: |
-          set -euo pipefail
-          BIN_PATH="target/${TARGET}/release/harness-sync"
-          test -f "$BIN_PATH"
-          if [ "$NATIVE_TEST" = "true" ]; then
-            VER_OUT="$("$BIN_PATH" --version)"
-            echo "Verified version: $VER_OUT"
-            grep -F "$NEXT_VERSION" <<< "$VER_OUT"
-          else
-            file "$BIN_PATH"
-          fi
-          STAGE_DIR="dist/stage"
-          ARCHIVE_NAME="harness-sync-${TAG}-${TARGET}.tar.gz"
-          mkdir -p "$STAGE_DIR"
-          cp "$BIN_PATH" "$STAGE_DIR/harness-sync"
-          cp README.md LICENSE "$STAGE_DIR/"
-          tar -C "$STAGE_DIR" -czf "dist/${ARCHIVE_NAME}" harness-sync README.md LICENSE
-
-      - name: Upload release tarball
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-${{ matrix.target }}
-          path: dist/harness-sync-${{ needs.detect.outputs.tag }}-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-
-  publish-release:
-    name: Publish GitHub Release
-    needs:
-      - detect
-      - tag-release
-      - build-artifacts
-    if: needs.detect.outputs.should_release == 'true' && needs.detect.outputs.dry_run != 'true'
-    runs-on: ubuntu-latest
-    steps:
       - name: Download release archives
         uses: actions/download-artifact@v4
         with:

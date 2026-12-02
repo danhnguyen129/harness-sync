@@ -4,17 +4,9 @@ on:
   push:
     branches:
       - main
-      - release
-      - 'release/**'
-      - hotfix
-      - 'hotfix/**'
   pull_request:
     branches:
       - main
-      - release
-      - 'release/**'
-      - hotfix
-      - 'hotfix/**'
 
 permissions:
   contents: read
@@ -30,6 +22,7 @@ jobs:
   lint:
     name: Format, Clippy & Version Helper
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,15 +44,28 @@ jobs:
       - name: Test release version bump helper
         run: python3 scripts/version_bump.py --self-test
 
-  test-e2e:
-    name: Unit & E2E Tests (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-    runs-on: ${{ matrix.os }}
+  test-linux:
+    name: Unit & E2E Tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit and E2E test suite
+        run: cargo test --locked --all-targets
+
+  test-macos:
+    name: Unit & E2E Tests (macos-latest)
+    if: github.event_name == 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
