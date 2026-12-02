@@ -239,16 +239,17 @@ cargo test
 ## CI, Branching & Releases
 
 - **Continuous Integration ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**:
-  Runs free GitHub Actions checks on pull requests and pushes to `main`, `release`, `release/**`, `hotfix`, and `hotfix/**`:
-  - `lint` (`ubuntu-latest`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `python3 scripts/version_bump.py --self-test`.
-  - `test-e2e` (`ubuntu-latest`, `macos-latest`): full unit and E2E test suite (`cargo test --locked --all-targets`).
+  Runs free GitHub Actions checks targeting `main` without competing for macOS runners:
+  - `lint` (`ubuntu-latest`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `python3 scripts/version_bump.py --self-test` on pushes and PRs.
+  - `test-linux` (`ubuntu-latest`): full unit and E2E test suite (`cargo test --locked --all-targets`) on pushes and PRs.
+  - `test-macos` (`macos-latest`): full unit and E2E test suite (`cargo test --locked --all-targets`) on pull requests (while pushes to `main` verify and build macOS once inside `release.yml`).
 - **Automated Releases & Hotfixes ([`.github/workflows/release.yml`](.github/workflows/release.yml))**:
   Merging a PR into `main` automatically resolves the baseline version as `max(Cargo.toml version, highest stable semver Git tag)` and detects the source branch (or PR label) via [`scripts/version_bump.py`](scripts/version_bump.py):
-  - **Minor release (`1.x.0`)**: merge a PR from `release` or `release/*` (or apply label `release`). Bumps `0.1.0 -> 1.0.0`, then `1.0.0 -> 1.1.0`, `1.1.2 -> 1.2.0`, etc. (or uses an explicit `X.Y.0` suffix like `release/v1.0.0`).
+  - **Minor release (`1.x.0`)**: merge a PR from `release` or `release/*` (or apply label `release`). Bumps `0.1.0 -> 1.0.0`, then `1.0.0 -> 1.1.0`, `1.1.2 -> 1.2.0`, etc. (or uses an explicit `X.Y.0` suffix like `release/initial-1.0.0`).
   - **Hotfix patch (`1.x.y`)**: merge a PR from `hotfix` or `hotfix/*` (or apply label `hotfix`). Bumps `1.1.0 -> 1.1.1`, `1.1.1 -> 1.1.2`, etc. (or uses an explicit `X.Y.Z` suffix).
   - **Major release (`X.0.0`)**: apply PR label `major` or run **Actions → Release → Run workflow** (`workflow_dispatch`) with `bump` (`release` / `hotfix` / `major`), optional `version`, and `dry_run`.
 - **Published Artifacts & Self-Update**:
-  Every release re-verifies CI on Linux and macOS, creates an annotated Git tag `vX.Y.Z` on the verified `main` commit (respecting `main` branch PR rules without direct branch pushes), injects the release version into `--version` at build time (`HARNESS_SYNC_RELEASE_VERSION` / `git tag --points-at HEAD`), builds release binaries for `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin`, and publishes a GitHub Release with tarballs + `SHA256SUMS.txt`. You can upgrade any installed CLI via `harness-sync update` or `harness-sync update --latest-tag`.
+  Every release runs single-pass verification & release builds on Linux (`ubuntu-latest`) and macOS (`macos-latest`, building both `aarch64-apple-darwin` and `x86_64-apple-darwin`), pushes an annotated Git tag `vX.Y.Z` on the verified `main` commit once all tests & builds pass (respecting `main` branch PR rules without direct branch pushes), injects the release version into `--version` at build time (`HARNESS_SYNC_RELEASE_VERSION` / `git tag --points-at HEAD`), and publishes a GitHub Release with tarballs + `SHA256SUMS.txt`. You can upgrade any installed CLI via `harness-sync update` or `harness-sync update --latest-tag`.
 
 ## License
 
